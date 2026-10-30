@@ -1,6 +1,7 @@
 // IconCache.cs — значки модов для карточек. Ищутся рядом с DLL (<Id>.png/.jpg), в UserData\<Id>\icon.png,
 // в ModManager\Icons, у доступных из .zip — icon.png в архиве (формат Thunderstore), у остальных —
-// встроенный ресурс DLL с именем icon/logo. Грузятся в фоне (не больше двух сразу), уменьшаются до
+// встроенный ресурс DLL с именем icon/logo, у модов из справочника — картинка со страницы Nexus (NexusArt).
+// Грузятся в фоне (не больше двух сразу), уменьшаются до
 // размера карточки и хранятся в памяти (LRU). Пока значка нет (или его нет вовсе) — аватар с буквами.
 using System;
 using System.Collections.Generic;
@@ -75,13 +76,13 @@ internal sealed class IconCache : IDisposable
         e = new Entry { Used = ++_clock, Started = Stopwatch.GetTimestamp() };
         _map[key] = e;
         Requests++;
-        string id = m.Id, path = m.Path, entry = m.EntryName, asm = m.AssemblyName;
+        string id = m.Id, path = m.Path, entry = m.EntryName, asm = m.AssemblyName, modName = m.Name;
         bool avail = m.Available;
         if (Sync)
         {
             var sw = Stopwatch.StartNew();
             Bitmap? b = null; string src = "";
-            try { b = Load(id, asm, path, avail, entry, px, out src); } catch { }
+            try { b = Load(id, asm, modName, path, avail, entry, px, out src); } catch { }
             LoadMs += sw.Elapsed.TotalMilliseconds;
             Finish(e, b, src);
             serial = e.Serial;
@@ -96,7 +97,7 @@ internal sealed class IconCache : IDisposable
             try
             {
                 var sw = Stopwatch.StartNew();
-                b = Load(id, asm, path, avail, entry, px, out src);
+                b = Load(id, asm, modName, path, avail, entry, px, out src);
                 ms = sw.Elapsed.TotalMilliseconds;
             }
             catch { b = null; }
@@ -154,7 +155,7 @@ internal sealed class IconCache : IDisposable
 
     private const long MaxBytes = 4 << 20;
 
-    private Bitmap? Load(string id, string asm, string path, bool avail, string entry, int px, out string source)
+    private Bitmap? Load(string id, string asm, string modName, string path, bool avail, string entry, int px, out string source)
     {
         source = "";
         var files = new List<string>();
@@ -185,13 +186,21 @@ internal sealed class IconCache : IDisposable
         {
             var bytes = ZipIcon(path, entry);
             if (bytes != null) { var b = Decode(bytes, px, false); if (b != null) { source = path + " → icon.png"; return b; } }
-            return null;
         }
-        var (name, data) = EmbeddedIcon(path);
-        if (data != null)
+        else
         {
-            var b = Decode(data, px, true);
-            if (b != null) { source = Path.GetFileName(path) + " → " + name; return b; }
+            var (name, data) = EmbeddedIcon(path);
+            if (data != null)
+            {
+                var b = Decode(data, px, true);
+                if (b != null) { source = Path.GetFileName(path) + " → " + name; return b; }
+            }
+        }
+        // своего значка нет, но мод есть в справочнике — центр картинки со страницы Nexus (встроена в лаунчер)
+        if (KnownMods.Find(modName, asm, id) is { } km && NexusArt.Bytes(km.NexusId) is { } art)
+        {
+            var b = Decode(art, px, false);
+            if (b != null) { source = "Nexus Mods #" + km.NexusId + " — картинка со страницы мода"; return b; }
         }
         return null;
     }

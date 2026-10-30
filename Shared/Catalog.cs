@@ -442,6 +442,8 @@ public static class Catalog
             deps.Remove(m.Id);
             m.DependsOn = deps.OrderBy(x => x).ToList();
             if (cfg != null && string.IsNullOrWhiteSpace(m.Description) && cfg.Descriptions.TryGetValue(m.Id, out var d)) m.Description = d;
+            // нет ни своего, ни пользовательского — пересказ со страницы Nexus из справочника
+            m.Description = KnownMods.PreferRussian(m.Description, m.Name, m.AssemblyName, m.Id);
         }
     }
 

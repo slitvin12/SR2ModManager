@@ -208,6 +208,18 @@ static class ExtraTests
         check(keys.All(k => k.Length > 0) && keys.GroupBy(x => x).All(g => g.Count() == 1), "имена и псевдонимы не пересекаются между модами");
         check(KnownMods.All.Count(k => k.CreatorToolkit.Length > 0) >= 30, "проверено с Creator Toolkit: " + KnownMods.All.Count(k => k.CreatorToolkit.Length > 0) + " модов");
         check(KnownMods.All.All(k => k.Url == "https://www.nexusmods.com/slimerancher2/mods/" + k.NexusId), "у каждого — ссылка на страницу Nexus");
+        check(KnownMods.All.All(k => k.Desc.Length >= 10 && k.Desc.Any(c => c >= 'а' && c <= 'я')), "у каждого — описание по-русски");
+        check(KnownMods.DescriptionOf(42).Contains("золотых") && KnownMods.DescriptionOf(999999) == "", "описание по id Nexus; неизвестный id — пусто");
+        check(KnownMods.PreferRussian("", "MoreVaccablesMod").Contains("золотых"), "нет описания — берётся русское с Nexus");
+        check(KnownMods.PreferRussian("Makes Airnet indestructable.", "Infinity AirNet") != "Makes Airnet indestructable.", "английское описание из DLL заменяется русским");
+        check(KnownMods.PreferRussian("Своё описание", "MoreVaccablesMod") == "Своё описание", "русское описание мода не перетирается");
+        check(KnownMods.PreferRussian("Some text", "НеизвестныйМодXYZ") == "Some text", "неизвестный мод — описание не меняется");
+        {
+            var root = AppContext.BaseDirectory;
+            while (root != null && !System.IO.Directory.Exists(System.IO.Path.Combine(root, "Launcher", "nexus"))) root = System.IO.Path.GetDirectoryName(root);
+            var noArt = root == null ? KnownMods.All.ToList() : KnownMods.All.Where(k => !System.IO.File.Exists(System.IO.Path.Combine(root, "Launcher", "nexus", k.NexusId + ".jpg"))).ToList();
+            check(noArt.Count == 0, "у каждого — картинка Launcher\\nexus\\<id>.jpg" + (noArt.Count > 0 ? "; нет у: " + string.Join(", ", noArt.Select(k => k.NexusId)) : ""));
+        }
         var vm = Mf("VacuumModifications"); vm.MelonName = "Vacuum Modifications";
         var facts = CompatChecker.Facts(vm);
         check(facts.Contains("Nexus Mods #45") && facts.Contains("официальная поддержка в Ranching Together") && facts.Any(x => x.StartsWith("проверен с Creator Toolkit")),

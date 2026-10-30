@@ -1,0 +1,71 @@
+Картинки — со страниц модов на Nexus Mods, права принадлежат их авторам (собрано tools/nexus_art.py).
+5	Growable Moondew Nectar	Atmudia	https://www.nexusmods.com/slimerancher2/mods/5	https://staticdelivery.nexusmods.com/mods/4823/images/5/5-1665843316-1480998953.png
+7	Continuous Sprint	Ludovix2812	https://www.nexusmods.com/slimerancher2/mods/7	https://staticdelivery.nexusmods.com/mods/4823/images/7/7-1665850807-2001500994.png
+9	TarrFireSlime	FhpSlime	https://www.nexusmods.com/slimerancher2/mods/9	https://staticdelivery.nexusmods.com/mods/4823/images/9/9-1666262811-1590623501.png
+12	Rich Presence Mod	Atmudia	https://www.nexusmods.com/slimerancher2/mods/12	https://staticdelivery.nexusmods.com/mods/4823/images/12/12-1759083779-1877459535.png
+14	Cube Slimes	MegaPiggy	https://www.nexusmods.com/slimerancher2/mods/14	https://staticdelivery.nexusmods.com/mods/4823/images/14/14-1670739352-1857945843.png
+16	Glue Slimes	YLohkuhl	https://www.nexusmods.com/slimerancher2/mods/16	https://staticdelivery.nexusmods.com/mods/4823/images/16/16-1672356540-885160790.png
+18	Enhanced Plorts	YLohkuhl	https://www.nexusmods.com/slimerancher2/mods/18	https://staticdelivery.nexusmods.com/mods/4823/images/18/18-1672519914-1315527218.png
+25	Infinite Energy	GoldTarrRancher	https://www.nexusmods.com/slimerancher2/mods/25	https://staticdelivery.nexusmods.com/mods/4823/images/25/25-1677010585-565085266.png
+28	Scuttle Bugs Begone	MysteriousAeon and Atmudia	https://www.nexusmods.com/slimerancher2/mods/28	https://staticdelivery.nexusmods.com/mods/4823/images/28/28-1677461667-1264931985.png
+31	More Languages	Atmudia	https://www.nexusmods.com/slimerancher2/mods/31	https://staticdelivery.nexusmods.com/mods/4823/images/31/31-1678544151-1963034385.png
+42	More Vaccables	Atmudia	https://www.nexusmods.com/slimerancher2/mods/42	https://staticdelivery.nexusmods.com/mods/4823/images/42/42-1687615835-1260361647.png
+45	Vacuum Modifications	BreadCh4n	https://www.nexusmods.com/slimerancher2/mods/45	https://staticdelivery.nexusmods.com/mods/4823/images/45/45-1708138278-963875804.png
+50	Cotton Library (CORE MOD)	PinkTarr	https://www.nexusmods.com/slimerancher2/mods/50	https://staticdelivery.nexusmods.com/mods/4823/images/50/50-1751565325-2090595247.png
+52	More Yolky Slimes	markekraus	https://www.nexusmods.com/slimerancher2/mods/52	https://staticdelivery.nexusmods.com/mods/4823/images/52/52-1698865980-1732550707.jpeg
+53	BepInEx for Slime Rancher 2	BepInEx team	https://www.nexusmods.com/slimerancher2/mods/53	https://staticdelivery.nexusmods.com/mods/4823/images/53/53-1699486968-999524875.png
+57	Infinite Health	markekraus	https://www.nexusmods.com/slimerancher2/mods/57	https://staticdelivery.nexusmods.com/mods/4823/images/57/57-1699576383-1483319815.jpeg
+59	Pop All Gordos	markekraus	https://www.nexusmods.com/slimerancher2/mods/59	https://staticdelivery.nexusmods.com/mods/4823/images/59/59-1699727387-355135223.jpeg
+60	Starlight (formerly SR2E)	ThatFinn	https://www.nexusmods.com/slimerancher2/mods/60	https://staticdelivery.nexusmods.com/mods/4823/images/60/60-1778777928-1535002626.png
+61	Unlock All Maps	markekraus	https://www.nexusmods.com/slimerancher2/mods/61	https://staticdelivery.nexusmods.com/mods/4823/images/61/61-1700265591-1204683972.png
+63	Unlock All Ranch Expansions	markekraus	https://www.nexusmods.com/slimerancher2/mods/63	https://staticdelivery.nexusmods.com/mods/4823/images/63/63-1700362511-1048694117.png
+66	SUNBEAR	YLohkuhl	https://www.nexusmods.com/slimerancher2/mods/66	https://staticdelivery.nexusmods.com/mods/4823/images/66/66-1700554974-1094907849.png
+68	Walk On Water	markekraus	https://www.nexusmods.com/slimerancher2/mods/68	https://staticdelivery.nexusmods.com/mods/4823/images/68/68-1701198631-549596520.jpeg
+70	Infinite AirNet	ThatFinn	https://www.nexusmods.com/slimerancher2/mods/70	https://staticdelivery.nexusmods.com/mods/4823/images/70/70-1701351868-1597121676.png
+71	Skip Intro Sequence	markekraus	https://www.nexusmods.com/slimerancher2/mods/71	https://staticdelivery.nexusmods.com/mods/4823/images/71/71-1701709975-608453761.png
+72	More Slimefall	YLohkuhl	https://www.nexusmods.com/slimerancher2/mods/72	https://staticdelivery.nexusmods.com/mods/4823/images/72/72-1702518918-1184295099.png
+74	Better Gadgets	Alez	https://www.nexusmods.com/slimerancher2/mods/74	https://staticdelivery.nexusmods.com/mods/4823/images/74/74-1707501094-1973523295.png
+76	Chknn Rancher 3	Atmudia	https://www.nexusmods.com/slimerancher2/mods/76	https://staticdelivery.nexusmods.com/mods/4823/images/76/76-1712049387-916500807.jpeg
+78	Accelerator Things	Lionmeow	https://www.nexusmods.com/slimerancher2/mods/78	https://staticdelivery.nexusmods.com/mods/4823/images/78/78-1717105250-2115371776.png
+79	Plot Hider	Lionmeow	https://www.nexusmods.com/slimerancher2/mods/79	https://staticdelivery.nexusmods.com/mods/4823/images/79/79-1717978234-1009040243.png
+82	Custom Spawner Upgrade	YLohkuhl	https://www.nexusmods.com/slimerancher2/mods/82	https://staticdelivery.nexusmods.com/mods/4823/images/82/82-1722277650-1625260700.png
+96	Resource - Treasure Pod Scanner Mod	AlexanderR123	https://www.nexusmods.com/slimerancher2/mods/96	https://staticdelivery.nexusmods.com/mods/4823/images/96/96-1750585081-1353172689.png
+97	Rubber Slimes (SR2 Remake)	aureumapes aka shizophrenicgopher	https://www.nexusmods.com/slimerancher2/mods/97	https://staticdelivery.nexusmods.com/mods/4823/images/97/97-1750587004-1268140908.png
+98	Dream Slimes - SR2 Remake	aureumapes aka shizophrenicgopher	https://www.nexusmods.com/slimerancher2/mods/98	https://staticdelivery.nexusmods.com/mods/4823/images/98/98-1750887629-1204538986.png
+106	Slim Rancher 2 traduzione italiano - italian translation - lingua italiana - ITA mod	TurinaR	https://www.nexusmods.com/slimerancher2/mods/106	https://staticdelivery.nexusmods.com/mods/4823/images/106/106-1758866186-1328282478.jpg
+108	Gadget Changes	lizzerc	https://www.nexusmods.com/slimerancher2/mods/108	https://staticdelivery.nexusmods.com/mods/4823/images/108/108-1759348696-446598198.png
+109	Keep A Single Piece Of Food In Feeders	BreadCh4n	https://www.nexusmods.com/slimerancher2/mods/109	https://staticdelivery.nexusmods.com/mods/4823/images/109/109-1759509245-1065474976.png
+110	Drone Changes	BreadCh4n	https://www.nexusmods.com/slimerancher2/mods/110	https://staticdelivery.nexusmods.com/mods/4823/images/110/110-1759510381-480639022.png
+112	Slime Modification	shizophrenicgopher	https://www.nexusmods.com/slimerancher2/mods/112	https://staticdelivery.nexusmods.com/mods/4823/images/112/112-1759587266-720986775.png
+113	Shadow Rancher	YLohkuhl	https://www.nexusmods.com/slimerancher2/mods/113	https://staticdelivery.nexusmods.com/mods/4823/images/113/113-1759772352-1481642742.png
+115	Interpolator	PieKing1215	https://www.nexusmods.com/slimerancher2/mods/115	https://staticdelivery.nexusmods.com/mods/4823/images/115/115-1763018252-756174021.png
+117	No Greenhouse	ThatFinn	https://www.nexusmods.com/slimerancher2/mods/117	https://staticdelivery.nexusmods.com/mods/4823/images/117/117-1766286735-921858148.png
+118	Multiplayer - Ranching Together	Shark	https://www.nexusmods.com/slimerancher2/mods/118	https://staticdelivery.nexusmods.com/mods/4823/images/118/118-1768235529-1560400512.png
+119	Fov Changer	huoyan1231	https://www.nexusmods.com/slimerancher2/mods/119	https://staticdelivery.nexusmods.com/mods/4823/images/119/119-1766559301-154886805.png
+121	Cheat Table -- outdated	Dark-SintrixTeam	https://www.nexusmods.com/slimerancher2/mods/121	https://staticdelivery.nexusmods.com/mods/4823/images/121/121-1769199121-1268919832.png
+123	Dynamic HUD	DrParanoia	https://www.nexusmods.com/slimerancher2/mods/123	https://staticdelivery.nexusmods.com/mods/4823/images/123/123-1773003474-1162163476.png
+125	PhosphorAlwaysActive	PigPizza	https://www.nexusmods.com/slimerancher2/mods/125	https://staticdelivery.nexusmods.com/mods/4823/images/125/125-1773798244-661048411.png
+127	Fix First Person Object Viewbob	Brynzananas	https://www.nexusmods.com/slimerancher2/mods/127	https://staticdelivery.nexusmods.com/mods/4823/images/127/127-1775392138-1161571614.png
+128	Interpolate All Rigid Bodies	Brynzananas	https://www.nexusmods.com/slimerancher2/mods/128	https://staticdelivery.nexusmods.com/mods/4823/images/128/128-1775399327-1206026495.png
+129	Remove Gadget Cooldown When Placed	Brynzananas	https://www.nexusmods.com/slimerancher2/mods/129	https://staticdelivery.nexusmods.com/mods/4823/images/129/129-1776349419-1259350626.png
+131	Slime Rancher 2 Performance Suite (FPS Counter and Frame Limiter)	Damian0O0	https://www.nexusmods.com/slimerancher2/mods/131	https://staticdelivery.nexusmods.com/mods/4823/images/131/131-1777548744-1143102233.png
+134	Smooth Zoom	DamianT0Zi0mal	https://www.nexusmods.com/slimerancher2/mods/134	https://staticdelivery.nexusmods.com/mods/4823/images/134/134-1777537453-514659072.png
+137	Simple Crouch	Damian0O0	https://www.nexusmods.com/slimerancher2/mods/137	https://staticdelivery.nexusmods.com/mods/4823/images/137/137-1778193085-1416519781.jpg
+138	Name Your Save	Damiano	https://www.nexusmods.com/slimerancher2/mods/138	https://staticdelivery.nexusmods.com/mods/4823/images/138/138-1777933888-1665644518.png
+141	Radiant Chime	Damian0O0	https://www.nexusmods.com/slimerancher2/mods/141	https://staticdelivery.nexusmods.com/mods/4823/images/141/141-1777877132-1567861324.png
+145	Ultimate Vacpack Overhaul - Vacpack Filter Extra Slots Item Stacking Suction and Shooting Prevention	Damian0O0	https://www.nexusmods.com/slimerancher2/mods/145	https://staticdelivery.nexusmods.com/mods/4823/images/145/145-1789327166-1167439051.jpg
+147	Pulse Vacuum	Damian0O0	https://www.nexusmods.com/slimerancher2/mods/147	https://staticdelivery.nexusmods.com/mods/4823/images/147/147-1778324031-673760414.png
+153	Rancher Minimap	Contomo	https://www.nexusmods.com/slimerancher2/mods/153	https://staticdelivery.nexusmods.com/mods/4823/images/153/153-1777988168-1574883009.png
+154	SR2ESP	pixiemays	https://www.nexusmods.com/slimerancher2/mods/154	https://staticdelivery.nexusmods.com/mods/4823/images/154/154-1778072811-1774521425.png
+155	Rancher's Titles	Damian0O0	https://www.nexusmods.com/slimerancher2/mods/155	https://staticdelivery.nexusmods.com/mods/4823/images/155/155-1778286154-653987686.png
+156	Classic Flashlight	Damian0O0	https://www.nexusmods.com/slimerancher2/mods/156	https://staticdelivery.nexusmods.com/mods/4823/images/156/156-1778358764-522973886.png
+158	Peculiar Slimes	ThatFinn	https://www.nexusmods.com/slimerancher2/mods/158	https://staticdelivery.nexusmods.com/mods/4823/images/158/158-1778843393-1069541369.png
+161	Slimy Ranger (Google Translate Edition)	ThatFinn	https://www.nexusmods.com/slimerancher2/mods/161	https://staticdelivery.nexusmods.com/mods/4823/images/161/161-1779410278-1106211836.png
+162	SR2 Gyro Aim	FunkyBumbleton	https://www.nexusmods.com/slimerancher2/mods/162	https://staticdelivery.nexusmods.com/mods/4823/images/162/162-1780023332-1215440128.jpg
+165	Upgraded Linked Cannon	ShadowSneak	https://www.nexusmods.com/slimerancher2/mods/165	https://staticdelivery.nexusmods.com/mods/4823/images/165/165-1780519836-380267891.png
+172	Custom Ranch Builder	alkaelarrogante1	https://www.nexusmods.com/slimerancher2/mods/172	https://staticdelivery.nexusmods.com/mods/4823/images/172/172-1785222865-1365473434.jpg
+177	Better Drones	Shark	https://www.nexusmods.com/slimerancher2/mods/177	https://staticdelivery.nexusmods.com/mods/4823/images/177/177-1783974897-41499297.jpg
+179	Placement Improvements	Lunarsnail0	https://www.nexusmods.com/slimerancher2/mods/179	https://staticdelivery.nexusmods.com/mods/4823/images/179/179-1786798502-169261788.png
+191	Map Tweaks	pmbroad	https://www.nexusmods.com/slimerancher2/mods/191	https://staticdelivery.nexusmods.com/mods/4823/images/191/191-1790657440-1342959652.jpg
+193	Slime rancher 2 Infinite energy mod	cpajor	https://www.nexusmods.com/slimerancher2/mods/193	https://staticdelivery.nexusmods.com/mods/4823/images/193/193-1791104604-1986748789.png
+197	Slime Rancher 2 Thai language	ooiiza123	https://www.nexusmods.com/slimerancher2/mods/197	https://staticdelivery.nexusmods.com/mods/4823/images/197/197-1793183285-2066647309.png

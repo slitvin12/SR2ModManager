@@ -718,7 +718,8 @@ internal sealed class Panel
 
     private string SubLine(ModEntry m)
     {
-        string sub = !string.IsNullOrWhiteSpace(m.Description) ? m.Description.Replace('\r', ' ').Replace('\n', ' ').Trim()
+        string desc = !string.IsNullOrWhiteSpace(m.Description) ? m.Description : KnownMods.Find(m.Name, m.AssemblyName, m.Id)?.Desc ?? "";
+        string sub = !string.IsNullOrWhiteSpace(desc) ? desc.Replace('\r', ' ').Replace('\n', ' ').Trim()
                    : !string.IsNullOrWhiteSpace(m.Author) ? "Автор: " + m.Author
                    : m.FileName;
         if (m.DependsOn.Count > 0 && !sub.Contains("Нужен")) sub = "Нужен: " + string.Join(", ", m.DependsOn.Select(NameOf)) + " · " + sub;

@@ -4,6 +4,7 @@
 using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.IO;
 using System.Linq;
 using System.Windows.Forms;
@@ -320,15 +321,55 @@ internal sealed class DetailsView : Canvas
         }
     }
 
+    /// Картинка со скруглёнными краями и тонкой рамкой (при наведении — рамка цвета ссылки).
+    private void DrawArt(Graphics g, Image img, Rectangle r)
+    {
+        float rad = Px(8);
+        var state = g.Save();
+        using (var path = Theme.RoundRect(r, rad))
+        {
+            g.SetClip(path, CombineMode.Intersect);
+            g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+            g.DrawImage(img, r);
+        }
+        g.Restore(state);
+        bool hot = IsHover("art");
+        Theme.StrokeRound(g, r, rad, hot ? Theme.Blue : Theme.Line, Math.Max(1f, S) * (hot ? 2f : 1f));
+    }
+
     /// Описание, «новая версия / не установлен», проблемы файла и совместимость.
     private int MainPart(Graphics g, ModEntry m, int x, int y, int w, bool avail, UpdateInfo? upd)
     {
         // ── описание
         bool noDesc = string.IsNullOrWhiteSpace(m.Description);
         string desc = noDesc ? "Описания нет. Его можно дописать в UserData\\ModManager\\profiles.json → «descriptions»." : m.Description;
-        int dh = Theme.WrapHeight(desc, Theme.Body, w);
-        Theme.Wrap(g, desc, Theme.Body, new Rectangle(x, y, w, dh + Px(2)), noDesc ? Theme.Hint : Theme.Navy);
-        y += dh + Px(14);
+        var km = KnownMods.Find(m.Name, m.AssemblyName, m.Id);
+        var art = km != null ? NexusArt.Picture(km.NexusId) : null;
+        if (art != null)
+        {
+            int aw = Math.Min(Px(208), w * 40 / 100);
+            bool side = w - aw - Px(16) >= Px(230);
+            if (!side) aw = Math.Min(w, Px(320));
+            var ar = new Rectangle(x, y + Px(2), aw, aw * 9 / 16);
+            DrawArt(g, art, ar);
+            AddHit(ar, "art", () => LinkRequested?.Invoke(km!.Url), "Страница мода на Nexus Mods (" + km!.Url + ")");
+            int tx = side ? ar.Right + Px(16) : x, tw = side ? w - aw - Px(16) : w, ty = side ? y : ar.Bottom + Px(10);
+            int th = Theme.WrapHeight(desc, Theme.Body, tw);
+            Theme.Wrap(g, desc, Theme.Body, new Rectangle(tx, ty, tw, th + Px(2)), noDesc ? Theme.Hint : Theme.Navy);
+            ty += th;
+            string src = !noDesc && m.Description == km.Desc ? "Описание и картинка — со страницы мода на Nexus Mods" : "Картинка — со страницы мода на Nexus Mods";
+            int sh = Theme.WrapHeight(src, Theme.Small, tw);
+            Theme.Wrap(g, src, Theme.Small, new Rectangle(tx, ty + Px(6), tw, sh + Px(2)), Theme.Hint);
+            ty += Px(6) + sh;
+            y = Math.Max(side ? ar.Bottom : 0, ty) + Px(14);
+        }
+        else
+        {
+            int dh = Theme.WrapHeight(desc, Theme.Body, w);
+            Theme.Wrap(g, desc, Theme.Body, new Rectangle(x, y, w, dh + Px(2)), noDesc ? Theme.Hint : Theme.Navy);
+            y += dh + Px(14);
+        }
 
         // ── не установлен / есть новая версия / устарел
         if (avail)

@@ -315,6 +315,8 @@ public sealed class ModStore
             deps.Remove(m.Id);
             m.DependsOn = deps.OrderBy(x => x).ToList();
             if (string.IsNullOrWhiteSpace(m.Description) && cfg.Descriptions.TryGetValue(m.Id, out var d)) m.Description = d;
+            // Нет своего описания — берём русское описание со страницы мода на Nexus (KnownMods).
+            m.Description = KnownMods.PreferRussian(m.Description, m.Name, m.AssemblyName, m.Id);
         }
     }
 
