@@ -764,10 +764,17 @@ public sealed class ModStore
         }
         string root = forcedRoot ?? (e.Kind == "Plugin" ? "Plugins" : e.Kind is "Mod" or "Expansion" ? "Mods" : "UserLibs");
         string label = string.IsNullOrWhiteSpace(e.Name) ? e.Id : e.Name;
+        string original = file;
+        file = CleanInstallName(file, e); // «SR2MP (2).dll» → «SR2MP.dll», «����.dll» из архива с китайским именем → имя сборки
         if (root == "Mods")
         {
+            // тот же мод уже стоит под другим именем файла (та же сборка) — заменить его, а не класть вторую копию
+            var copies = SameModCopies(e, file);
+            if (copies.Count == 1 && !IsDirtyName(IOPath.GetFileName(copies[0]))) file = IOPath.GetFileName(copies[0]);
             string inMods = IOPath.Combine(ModsDir, file), inDisabled = IOPath.Combine(DisabledDir, file);
-            bool keepDisabled = !File.Exists(inMods) && File.Exists(inDisabled); // обновление выключенного мода
+            copies.RemoveAll(c => c.Equals(inMods, StringComparison.OrdinalIgnoreCase) || c.Equals(inDisabled, StringComparison.OrdinalIgnoreCase));
+            bool anyOn = File.Exists(inMods) || copies.Any(c => !IsInDisabled(c));
+            bool keepDisabled = !anyOn && (File.Exists(inDisabled) || copies.Count > 0); // обновление выключенного мода
             string dst = keepDisabled ? inDisabled : inMods;
             Directory.CreateDirectory(IOPath.GetDirectoryName(dst)!);
             string tmp = dst + ".installing";
@@ -777,12 +784,17 @@ public sealed class ModStore
                 if (File.Exists(dst)) StashReplaced(dst, res);
                 if (!keepDisabled && File.Exists(inDisabled)) StashReplaced(inDisabled, res); // чтобы не было дубликата
                 File.Move(tmp, dst);
+                foreach (var c in copies)
+                {   // старые копии под другими именами («Mod (1).dll») — в _replaced, их Id в наборах — на новый
+                    try { if (File.Exists(c)) { StashReplaced(c, res); RenameModId(IOPath.GetFileNameWithoutExtension(c), IOPath.GetFileNameWithoutExtension(file)); } }
+                    catch (Exception ex) { res.Log.Add($"не удалось убрать старую копию {IOPath.GetFileName(c)}: {ex.Message}"); }
+                }
             }
             finally { try { if (File.Exists(tmp)) File.Delete(tmp); } catch { } }
             res.Moved++;
-            res.Log.Add($"установлен: {file} → {(keepDisabled ? "Mods\\Disabled" : "Mods")}");
+            res.Log.Add($"установлен: {file} → {(keepDisabled ? "Mods\\Disabled" : "Mods")}" + (original.Equals(file, StringComparison.OrdinalIgnoreCase) ? "" : $" (файл назывался «{original}»)"));
             res.Installed.Add(label + (keepDisabled ? " (выключен)" : ""));
-            res.InstalledIds.Add(e.Id);
+            res.InstalledIds.Add(IOPath.GetFileNameWithoutExtension(file));
             return;
         }
         string dir = root == "Plugins" ? PluginsDir : UserLibsDir;
@@ -799,6 +811,79 @@ public sealed class ModStore
         res.Moved++;
         res.Log.Add($"установлен: {file} → {root}");
         res.Installed.Add(label + " → " + root);
+    }
+
+    private static readonly Regex BrowserCopyRx = new(@"\s*\(\d{1,3}\)$", RegexOptions.CultureInvariant);
+    // имя файла, скачанного с Nexus: «<название>-<id мода>-<версия через дефисы>-<время>», например «Creator Toolkit-199-0-8-5-1730000000»
+    private static readonly Regex NexusDownloadRx = new(@"^(.+?)-\d+(?:-[0-9a-z]+)*-\d{9,11}$", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
+    private static readonly Regex VersionTailRx = new(@"^[\s._-]*v?\d+(?:[._]\d+)*(?:[\s._-]*[a-z0-9]+)?$", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
+
+    /// Имя, под которым DLL ляжет в игру: без хвоста копии браузера « (2)», без версии в имени («SlimeLive-0.7» → имя сборки)
+    /// и без «кракозябр» (имя из архива в другой кодировке — тогда берётся имя сборки).
+    public static string CleanInstallName(string file, ModEntry e)
+    {
+        string stem = IOPath.GetFileNameWithoutExtension(file ?? "");
+        string ext = IOPath.GetExtension(file ?? "");
+        if (ext.Length == 0) ext = ".dll";
+        string asm = e?.AssemblyName ?? "";
+        bool asmOk = asm.Length > 0 && asm.IndexOfAny(IOPath.GetInvalidFileNameChars()) < 0;
+        string s = BrowserCopyRx.Replace(stem.Trim(), "");
+        if (s.IndexOf('\uFFFD') >= 0 || s.Length == 0) s = asmOk ? asm : s.Replace('\uFFFD', '_');
+        else if (NexusDownloadRx.Match(s) is { Success: true } nx) s = asmOk ? asm : nx.Groups[1].Value.Trim();
+        else if (asmOk && !s.Equals(asm, StringComparison.OrdinalIgnoreCase) && s.StartsWith(asm, StringComparison.OrdinalIgnoreCase)
+                 && VersionTailRx.IsMatch(s.Substring(asm.Length))) s = asm;
+        return (s.Length == 0 ? stem : s) + ext;
+    }
+
+    /// Имя похоже на случайное: копия браузера или «кракозябры».
+    public static bool IsDirtyName(string file)
+    {
+        string stem = IOPath.GetFileNameWithoutExtension(file ?? "");
+        return BrowserCopyRx.IsMatch(stem) || stem.IndexOf('\uFFFD') >= 0;
+    }
+
+    private bool IsInDisabled(string path) => string.Equals(IOPath.GetDirectoryName(IOPath.GetFullPath(path))?.TrimEnd('\\', '/'), IOPath.GetFullPath(DisabledDir).TrimEnd('\\', '/'), StringComparison.OrdinalIgnoreCase);
+
+    /// Уже установленные копии того же мода (та же сборка) под другими именами файла — в Mods и Mods\Disabled.
+    private List<string> SameModCopies(ModEntry e, string file)
+    {
+        var list = new List<string>();
+        if (e == null || !e.Readable || string.IsNullOrWhiteSpace(e.AssemblyName)) return list;
+        foreach (string dir in new[] { ModsDir, DisabledDir })
+        {
+            if (!Directory.Exists(dir)) continue;
+            foreach (string f in Directory.EnumerateFiles(dir, "*.dll"))
+            {
+                if (IOPath.GetFileName(f).Equals(file, StringComparison.OrdinalIgnoreCase)) continue;
+                try
+                {
+                    var x = ReadCached(f, dir == ModsDir);
+                    if (x.Readable && x.AssemblyName.Equals(e.AssemblyName, StringComparison.OrdinalIgnoreCase)) list.Add(f);
+                }
+                catch { }
+            }
+        }
+        return list;
+    }
+
+    /// Мод сменил имя файла (а значит, и Id): поправить наборы, описания и зависимости в profiles.json.
+    public void RenameModId(string oldId, string newId)
+    {
+        if (string.IsNullOrEmpty(oldId) || string.IsNullOrEmpty(newId) || oldId.Equals(newId, StringComparison.OrdinalIgnoreCase)) return;
+        try
+        {
+            if (!File.Exists(ConfigPath)) return;
+            var c = LoadConfig();
+            bool changed = false;
+            string Fix(string s) { if (string.Equals(s, oldId, StringComparison.OrdinalIgnoreCase)) { changed = true; return newId; } return s; }
+            foreach (var p in c.Profiles) p.Mods = p.Mods.Select(Fix).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            if (c.Descriptions.TryGetValue(oldId, out var d) && !c.Descriptions.ContainsKey(newId)) { c.Descriptions.Remove(oldId); c.Descriptions[newId] = d; changed = true; }
+            if (c.ExtraDependencies.TryGetValue(oldId, out var deps) && !c.ExtraDependencies.ContainsKey(newId)) { c.ExtraDependencies.Remove(oldId); c.ExtraDependencies[newId] = deps; changed = true; }
+            foreach (var k in c.ExtraDependencies.Keys.ToList()) c.ExtraDependencies[k] = c.ExtraDependencies[k].Select(Fix).ToList();
+            foreach (var g in c.Conflicts) for (int i = 0; i < g.Count; i++) g[i] = Fix(g[i]);
+            if (changed) SaveConfig(c);
+        }
+        catch { }
     }
 
     private void InstallZip(string zipPath, ApplyResult res)

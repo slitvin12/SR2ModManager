@@ -82,6 +82,27 @@ internal class Canvas : Surface
     }
 
     protected bool IsHover(string key) => HoverKey == key;
+
+    /// Плавное наведение: зона подсвечивается за ~90 мс и гаснет за ~200 мс (включается SmoothHover = true).
+    protected bool SmoothHover;
+    private Dictionary<string, Tween>? _hot;
+
+    /// Насколько зона «под мышью» сейчас: 0..1 (без SmoothHover — ровно 0 или 1).
+    protected float Hot(string key)
+    {
+        if (SmoothHover && _hot != null && _hot.TryGetValue(key, out var t)) return t.Value;
+        return HoverKey == key ? 1f : 0f;
+    }
+
+    private void HoverMoved(string? old, string? now)
+    {
+        if (!SmoothHover || !Anim.Enabled) return;
+        _hot ??= new Dictionary<string, Tween>();
+        if (old != null) { if (!_hot.TryGetValue(old, out var a)) _hot[old] = a = new Tween(1f); a.To(0f, 200, this); }
+        if (now != null) { if (!_hot.TryGetValue(now, out var b)) _hot[now] = b = new Tween(0f); b.To(1f, 90, this); }
+        if (_hot.Count > 24)
+            foreach (var k in _hot.Where(kv => kv.Value.Target <= 0f && !kv.Value.Running).Select(kv => kv.Key).ToList()) _hot.Remove(k);
+    }
     protected bool IsDown(string key) => PressKey == key && HoverKey == key;
 
     protected Hit? HitAt(Point p)
@@ -98,7 +119,7 @@ internal class Canvas : Surface
     {
         var h = HitAt(p);
         string? k = h?.Key;
-        if (k != HoverKey) { string? old = HoverKey; HoverKey = k; InvalidateHot(old, k); }
+        if (k != HoverKey) { string? old = HoverKey; HoverKey = k; HoverMoved(old, k); InvalidateHot(old, k); }
         Cursor = h != null && h.Hand ? Cursors.Hand : Cursors.Default;
         string? tip = h?.Tip;
         if (tip != _tipText) { _tipText = tip; Tips.SetToolTip(this, tip ?? ""); }
@@ -109,7 +130,7 @@ internal class Canvas : Surface
     protected override void OnMouseLeave(EventArgs e)
     {
         base.OnMouseLeave(e);
-        if (HoverKey != null || PressKey != null) { string? oh = HoverKey, op = PressKey; HoverKey = null; PressKey = null; InvalidateHot(oh, op); }
+        if (HoverKey != null || PressKey != null) { string? oh = HoverKey, op = PressKey; HoverKey = null; PressKey = null; HoverMoved(oh, null); InvalidateHot(oh, op); }
         Cursor = Cursors.Default;
         if (_tipText != null) { _tipText = null; Tips.SetToolTip(this, ""); }
     }
@@ -140,7 +161,8 @@ internal enum Look { Primary, Secondary, Ghost, Danger, DangerFill, Quiet, Outli
 /// Кнопка-капсула.
 internal sealed class PillButton : Surface
 {
-    private bool _hover, _down;
+    private bool _down;
+    private readonly Tween _hoverT = new(0f);   // плавное наведение 0..1
     public Look Look;
     public string Glyph;
     public bool IconOnly;
@@ -165,8 +187,8 @@ internal sealed class PillButton : Surface
 
     protected override void OnTextChanged(EventArgs e) { base.OnTextChanged(e); Invalidate(); }
     protected override void OnEnabledChanged(EventArgs e) { base.OnEnabledChanged(e); Invalidate(); Cursor = Enabled ? Cursors.Hand : Cursors.Default; }
-    protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); _hover = true; Invalidate(); }
-    protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); _hover = false; _down = false; Invalidate(); }
+    protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); _hoverT.To(1f, 90, this); Invalidate(); }
+    protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); _down = false; _hoverT.To(0f, 220, this); Invalidate(); }
     protected override void OnMouseDown(MouseEventArgs e) { base.OnMouseDown(e); if (e.Button == MouseButtons.Left) { _down = true; Invalidate(); } }
     protected override void OnMouseUp(MouseEventArgs e) { base.OnMouseUp(e); _down = false; Invalidate(); }
 
@@ -184,29 +206,45 @@ internal sealed class PillButton : Surface
         return Math.Max(w, Px(44));
     }
 
-    protected override void Draw(Graphics g)
+    /// Цвета кнопки в состоянии «наведена/нажата».
+    private (Color Bg, Color Fg, Color Border) Palette(bool hover, bool down)
     {
-        var r = new RectangleF(0, 0, Width, Height);
         Color bg, fg, border = Color.Empty;
         switch (Look)
         {
             case Look.Primary:
-                bg = _down ? Theme.Mix(Theme.TealDark, Theme.Navy, 0.12f) : _hover ? Theme.TealDark : Theme.Teal; fg = Color.White; break;
+                bg = down ? Theme.Mix(Theme.TealDark, Theme.Navy, 0.12f) : hover ? Theme.TealDark : Theme.Teal; fg = Color.White; break;
             case Look.Danger:
-                bg = _hover ? Theme.CoralTint : Color.Transparent; fg = Theme.CoralText; border = _hover ? Theme.Coral : Theme.Line; break;
+                bg = hover ? Theme.CoralTint : Color.Transparent; fg = Theme.CoralText; border = hover ? Theme.Coral : Theme.Line; break;
             case Look.DangerFill:
-                bg = _down ? Theme.Mix(Theme.Coral, Theme.Navy, 0.15f) : _hover ? Theme.Mix(Theme.Coral, Theme.Navy, 0.08f) : Theme.Coral; fg = Color.White; break;
+                bg = down ? Theme.Mix(Theme.Coral, Theme.Navy, 0.15f) : hover ? Theme.Mix(Theme.Coral, Theme.Navy, 0.08f) : Theme.Coral; fg = Color.White; break;
             case Look.Ghost:
-                bg = _down ? Theme.BeigeDark : _hover ? Theme.Beige : Color.Transparent; fg = Theme.NavySoft; break;
+                bg = down ? Theme.BeigeDark : hover ? Theme.Beige : Color.Transparent; fg = Theme.NavySoft; break;
             case Look.Quiet:
-                bg = _down ? Theme.BeigeDark : _hover ? Theme.Beige : Theme.Paper; fg = Theme.Navy; border = Theme.Line; break;
+                bg = down ? Theme.BeigeDark : hover ? Theme.Beige : Theme.Paper; fg = Theme.Navy; border = Theme.Line; break;
             case Look.Outline when Fill is { } fill:
-                bg = _down ? Theme.Mix(fill, Theme.BeigeDark, 0.8f) : _hover ? Theme.Mix(fill, Theme.Beige, 0.75f) : fill;
-                fg = Theme.Navy; border = Theme.Mix(Theme.Line, Theme.LineDark, _hover ? 0.9f : 0.5f); break;
+                bg = down ? Theme.Mix(fill, Theme.BeigeDark, 0.8f) : hover ? Theme.Mix(fill, Theme.Beige, 0.75f) : fill;
+                fg = Theme.Navy; border = Theme.Mix(Theme.Line, Theme.LineDark, hover ? 0.9f : 0.5f); break;
             case Look.Outline:
-                bg = _down ? Theme.BeigeDark : _hover ? Theme.Beige : Color.Transparent; fg = _hover ? Theme.Navy : Theme.NavySoft; border = Theme.LineDark; break;
+                bg = down ? Theme.BeigeDark : hover ? Theme.Beige : Color.Transparent; fg = hover ? Theme.Navy : Theme.NavySoft; border = Theme.LineDark; break;
             default:
-                bg = _down ? Theme.BeigeDark : _hover ? Theme.Mix(Theme.Beige, Theme.BeigeDark, 0.5f) : Theme.Beige; fg = Theme.Navy; break;
+                bg = down ? Theme.BeigeDark : hover ? Theme.Mix(Theme.Beige, Theme.BeigeDark, 0.5f) : Theme.Beige; fg = Theme.Navy; break;
+        }
+        return (bg, fg, border);
+    }
+
+    protected override void Draw(Graphics g)
+    {
+        var r = new RectangleF(0, 0, Width, Height);
+        float hv = _hoverT.Value;
+        Color bg, fg, border;
+        if (_down) (bg, fg, border) = Palette(true, true);
+        else if (hv >= 1f) (bg, fg, border) = Palette(true, false);
+        else if (hv <= 0f) (bg, fg, border) = Palette(false, false);
+        else
+        {   // посреди перехода — смесь «в покое» и «под мышью»
+            var a = Palette(false, false); var b = Palette(true, false);
+            bg = Theme.Blend(a.Bg, b.Bg, hv); fg = Theme.Blend(a.Fg, b.Fg, hv); border = Theme.Blend(a.Border, b.Border, hv);
         }
         if (!Enabled)
         {
@@ -219,7 +257,7 @@ internal sealed class PillButton : Surface
         var body = shadow ? new RectangleF(r.X + Px(1), r.Y + Px(1), r.Width - Px(2), r.Height - Px(3)) : r;
         float rad = Theme.Radius(body.Height, S);
         Theme.FillRound(g, body, rad, bg);
-        if (border != Color.Empty) Theme.StrokeRound(g, body, rad, border, Math.Max(1f, S));
+        if (border.A > 0) Theme.StrokeRound(g, body, rad, border, Math.Max(1f, S));
         var cr = Rectangle.Round(body);
         int isz = Px(13);
         if (IconOnly || string.IsNullOrEmpty(Text))
@@ -256,13 +294,13 @@ internal sealed class PillButton : Surface
 internal sealed class Tween
 {
     private float _from, _to;
-    private long _start;
+    private double _start;
     private int _ms;
 
     public Tween(float v) { _from = _to = v; }
 
     public float Target => _to;
-    private float Progress => _ms <= 0 ? 1f : Math.Clamp((Environment.TickCount64 - _start) / (float)_ms, 0f, 1f);
+    private float Progress => _ms <= 0 ? 1f : (float)Math.Clamp((Anim.Now - _start) / _ms, 0.0, 1.0);
     public bool Running => Anim.Enabled && Progress < 1f;
 
     public float Value
@@ -278,7 +316,7 @@ internal sealed class Tween
     public void To(float target, int ms, params Control[] owners)
     {
         if (Math.Abs(target - _to) < 0.001f) return;
-        _from = Value; _to = target; _start = Environment.TickCount64; _ms = ms;
+        _from = Value; _to = target; _start = Anim.Now; _ms = ms;
         foreach (var c in owners) Anim.Watch(c, ms);
     }
 
@@ -289,6 +327,25 @@ internal sealed class Tween
 internal static class Anim
 {
     public static bool Enabled = true;
+    /// Время в миллисекундах с точностью таймера высокого разрешения (TickCount шагает по ~16 мс — анимации «ступенькой»).
+    public static double Now => System.Diagnostics.Stopwatch.GetTimestamp() * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+
+    /// Окно плавно проявляется (из трея, при открытии). В снимке и без анимаций — сразу.
+    public static void FadeIn(Form f, int ms = 170)
+    {
+        if (!Enabled || f.IsDisposed) return;
+        double t0 = Now;
+        try { f.Opacity = 0.01; } catch { return; }
+        var t = new System.Windows.Forms.Timer { Interval = 10 };
+        t.Tick += (_, _) =>
+        {
+            double k = Math.Clamp((Now - t0) / ms, 0, 1);
+            if (f.IsDisposed) { t.Dispose(); return; }
+            if (k >= 1) { t.Dispose(); try { f.Opacity = 1; } catch { } return; }
+            try { f.Opacity = 1 - Math.Pow(1 - k, 2); } catch { t.Dispose(); }
+        };
+        t.Start();
+    }
     private static readonly Dictionary<Control, long> Until = new();
     private static System.Windows.Forms.Timer? _timer;
 
@@ -312,6 +369,61 @@ internal static class Anim
             if (kv.Key.IsDisposed || now > kv.Value) Until.Remove(kv.Key);
         }
         if (Until.Count == 0) _timer?.Stop();
+    }
+}
+
+/// Плавная прокрутка колесом/клавишами: позиция за ~160 мс (ease-out) доезжает до цели; новые шаги колеса
+/// прибавляются к цели, а не к текущему кадру. В снимке окна (--render) — сразу.
+internal sealed class SmoothScroll
+{
+    private readonly Control _owner;
+    private readonly Func<int> _get, _max;
+    private readonly Action<int> _set;
+    private readonly System.Windows.Forms.Timer _t = new() { Interval = 10 };
+    private int _from, _to;
+    private double _start;
+    public int Ms = 160;
+
+    public SmoothScroll(Control owner, Func<int> get, Action<int> set, Func<int> max)
+    {
+        _owner = owner; _get = get; _set = set; _max = max;
+        _t.Tick += (_, _) => Step();
+        owner.Disposed += (_, _) => _t.Dispose();
+    }
+
+    public bool Running => _t.Enabled;
+    /// Куда едем (во время анимации) или где стоим.
+    public int Target => _t.Enabled ? _to : _get();
+
+    public void By(int dy) => To(Target + dy);
+
+    public void To(int y)
+    {
+        int target = Math.Clamp(y, 0, Math.Max(0, _max()));
+        if (!Anim.Enabled || !_owner.IsHandleCreated || !_owner.Visible)
+        {
+            Stop();
+            if (target != _get()) _set(target);
+            return;
+        }
+        if (target == _get() && !_t.Enabled) return;
+        _from = _get(); _to = target; _start = Anim.Now;
+        if (!_t.Enabled) _t.Start();
+        Step();
+    }
+
+    /// Остановить анимацию там, где она сейчас (перетаскивание ползунка, переход к другому содержимому).
+    public void Stop() { _t.Stop(); }
+
+    private void Step()
+    {
+        if (_owner.IsDisposed) { _t.Stop(); return; }
+        double k = Math.Clamp((Anim.Now - _start) / Ms, 0, 1);
+        int pos = (int)Math.Round(_from + (_to - _from) * (1 - Math.Pow(1 - k, 3)));
+        if (k >= 1) { pos = _to; _t.Stop(); }
+        pos = Math.Clamp(pos, 0, Math.Max(0, _max()));
+        if (pos != _get()) _set(pos);
+        else if (k < 1 && pos == _to) _t.Stop();
     }
 }
 
@@ -827,7 +939,7 @@ internal sealed class PaintBox : Canvas
     public int Repaints;   // для замеров
     protected override void Draw(Graphics g) { Repaints++; Painter?.Invoke(g, this); }
     public void Zone(Rectangle r, string key, Action? click, string? tip = null, Action<Point>? right = null, bool hand = true) => AddHit(r, key, click, tip, right, hand);
-    public bool Hot(string key) => IsHover(key);
+    public new bool Hot(string key) => IsHover(key);
     public bool Pressed(string key) => IsDown(key);
 }
 
@@ -907,7 +1019,9 @@ internal sealed class StatusLine : Canvas
     /// Текст, тон или кнопки изменились (строку состояния «Компактного» стиля рисует другой элемент).
     public event Action? Changed;
 
-    public StatusLine() { Height = Px(40); }
+    private readonly Tween _appear = new(1f);   // новый текст проявляется и чуть подъезжает слева
+
+    public StatusLine() { Height = Px(40); SmoothHover = true; }
 
     public int Repaints;   // сколько раз строка реально перерисовывалась (для замеров)
 
@@ -919,7 +1033,13 @@ internal sealed class StatusLine : Canvas
                     && Actions.Select(a => a.Text).SequenceEqual(actions.Select(a => a.Item1));
         Tone = tone; Message = msg; Glyph = glyph;
         Actions.Clear(); Actions.AddRange(actions);
-        if (!same) { Repaints++; Invalidate(); Changed?.Invoke(); }
+        if (!same)
+        {
+            Repaints++;
+            if (msg.Length > 0 && IsHandleCreated && Visible) { _appear.Snap(0.2f); _appear.To(1f, 260, this); }
+            Invalidate();
+            Changed?.Invoke();
+        }
     }
 
     public static (Color bg, Color fg, Color icon) Colors(Tone t) => t switch
@@ -947,7 +1067,9 @@ internal sealed class StatusLine : Canvas
             Theme.FillRound(g, r, rad, bg);
             if (Tone == Tone.Neutral) Theme.StrokeRound(g, r, rad, Theme.Line, Math.Max(1f, S));
         }
-        int x = Px(14);
+        float ap = _appear.Value;
+        if (ap < 1f) { fg = Theme.Mix(bg, fg, ap); ic = Theme.Mix(bg, ic, ap); }
+        int x = Px(14) - (int)Math.Round((1f - ap) * Px(8));
         string glyph = Glyph ?? Tone switch { Tone.Warn => Theme.GWarning, Tone.Error => Theme.GError, Tone.Ok => Theme.GCheck, Tone.Info => Theme.GInfo, _ => Theme.GInfo };
         Theme.Glyph(g, glyph, new Rectangle(x - Px(2), 0, Px(20), Height), ic);
         x += Px(26);
@@ -958,10 +1080,10 @@ internal sealed class StatusLine : Canvas
             int w = Theme.Measure(text, Theme.ButtonFont).Width + Px(22);
             var ar = new Rectangle(right - w, (Height - Px(28)) / 2, w, Px(28));
             string key = "a" + i;
-            bool h = IsHover(key);
+            float h = Hot(key);
             float arad = Theme.Radius(ar.Height, S);
-            Theme.FillRound(g, ar, arad, h ? Theme.Paper : Theme.Alpha(Theme.Paper, Filled ? 150 : 0));
-            Theme.StrokeRound(g, ar, arad, h ? ic : Theme.Alpha(ic, 110), Math.Max(1f, S));
+            Theme.FillRound(g, ar, arad, Theme.Blend(Theme.Alpha(Theme.Paper, Filled ? 150 : 0), Theme.Paper, h));
+            Theme.StrokeRound(g, ar, arad, Theme.Mix(Theme.Alpha(ic, 110), ic, h), Math.Max(1f, S));
             Theme.Text(g, text, Theme.ButtonFont, ar, Theme.Navy, TextFormatFlags.HorizontalCenter);
             int idx = i;
             AddHit(ar, key, () => { if (idx < Actions.Count) Actions[idx].Act(); });

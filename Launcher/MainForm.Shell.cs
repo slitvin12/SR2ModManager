@@ -326,7 +326,7 @@ internal sealed partial class MainForm
                 Theme.Icon(g, sc.Icon, new RectangleF(cr.X + (d - P(13)) / 2f, cy - P(6.5f), P(13), P(13)), tf);
             }
             else Theme.Icon(g, sc.Icon, new RectangleF(r.X + P(13), cy - P(7), P(14), P(14)), sc.Sel || hot ? Theme.Navy : Theme.NavySoft);
-            Color? lit = sc.Key == "s:cat" && sc.Count.Length > 0 ? (slime ? Theme.Pink : Theme.Teal) : null;
+            Color? lit = sc.Key is "s:cat" or "s:online" && sc.Count.Length > 0 ? (slime ? Theme.Pink : Theme.Teal) : null;
             int cw = Count(sc.Count, r, sc.Sel, lit);
             int textR = cw > 0 ? countR - cw - P(6) : countR;
             // выбранный раздел — полужирным, если так помещается (иначе обычным: лучше целиком, чем с «…»)

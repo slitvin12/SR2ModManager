@@ -64,6 +64,13 @@ internal sealed class ModList : Canvas
     private long _animStart;
     private const int WheelMs = 150;
 
+    // плавное наведение строк: строка под мышью проявляется за ~90 мс, покинутая — гаснет за ~200 мс
+    // (обе картинки строки — из кэша, на переходе вторая рисуется поверх первой с прозрачностью)
+    private readonly Dictionary<string, (float From, float To, double Start, int Ms)> _hoverFx = new(StringComparer.OrdinalIgnoreCase);
+    private readonly System.Windows.Forms.Timer _hoverTimer = new() { Interval = 10 };
+    private string? _hoverId;
+    private (string Id, bool On)? _forceHover;
+
     // кэш готовых карточек: подпись → картинка
     public static bool CacheEnabled = true;
     private sealed class Cached { public Bitmap Bmp = null!; public long Used; }
@@ -90,12 +97,44 @@ internal sealed class ModList : Canvas
         SetStyle(ControlStyles.Selectable, true);
         TabStop = true;
         _wheel.Tick += (_, _) => WheelStep();
+        _hoverTimer.Tick += (_, _) => HoverTick();
         _mode = Mode;
+    }
+
+    /// Насколько строка сейчас «под мышью» (0..1); active — идёт переход.
+    private float HoverFx(string id, out bool active)
+    {
+        active = false;
+        if (!_hoverFx.TryGetValue(id, out var f)) return string.Equals(id, _hoverId, StringComparison.OrdinalIgnoreCase) ? 1f : 0f;
+        double k = Math.Clamp((Anim.Now - f.Start) / f.Ms, 0, 1);
+        active = k < 1;
+        return (float)(f.From + (f.To - f.From) * (1 - Math.Pow(1 - k, 3)));
+    }
+
+    private void StartHoverFx(string? id, float to, int ms)
+    {
+        if (id == null) return;
+        float from = HoverFx(id, out _);
+        if (Math.Abs(from - to) < 0.01f) { _hoverFx.Remove(id); return; }
+        _hoverFx[id] = (from, to, Anim.Now, ms);
+        if (!_hoverTimer.Enabled) _hoverTimer.Start();
+    }
+
+    private void HoverTick()
+    {
+        if (IsDisposed) { _hoverTimer.Stop(); return; }
+        foreach (var id in _hoverFx.Keys.ToList())
+        {
+            InvalidateCard(id);
+            HoverFx(id, out bool active);
+            if (!active) _hoverFx.Remove(id); // последний кадр — уже обычная картинка строки
+        }
+        if (_hoverFx.Count == 0) _hoverTimer.Stop();
     }
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing) { _wheel.Dispose(); ClearCache(); }
+        if (disposing) { _wheel.Dispose(); _hoverTimer.Dispose(); ClearCache(); }
         base.Dispose(disposing);
     }
 
@@ -260,6 +299,14 @@ internal sealed class ModList : Canvas
     /// Наведение/нажатие — перерисовать только затронутые карточки (или шапку таблицы).
     protected override void InvalidateHot(string? a, string? b)
     {
+        string? hid = HoverKey == null ? null : KeyId(HoverKey);
+        if (!string.Equals(hid, _hoverId, StringComparison.OrdinalIgnoreCase))
+        {
+            // во время прокрутки колесом строки под курсором меняются слишком быстро — там без переходов
+            if (Anim.Enabled && CacheEnabled && !_wheel.Enabled && IsHandleCreated) { StartHoverFx(_hoverId, 0f, 200); StartHoverFx(hid, 1f, 90); }
+            else _hoverFx.Clear();
+            _hoverId = hid;
+        }
         foreach (var k in new[] { a, b })
         {
             if (k == null) continue;
@@ -742,6 +789,11 @@ internal sealed class ModList : Canvas
         c.HInst = IsHover("inst:" + id);
         c.DInst = IsDown("inst:" + id);
         c.Hover = hid != null && hid.Equals(id, StringComparison.OrdinalIgnoreCase);
+        if (_forceHover is { } fh && string.Equals(fh.Id, id, StringComparison.OrdinalIgnoreCase))
+        {
+            c.Hover = fh.On;
+            if (!fh.On) { c.HTgl = false; c.HInst = false; c.DInst = false; }
+        }
         c.On = _m.On(id);
         c.Pending = !c.Avail && c.On != m.Enabled;
         c.Readable = m.Readable;
@@ -1257,8 +1309,41 @@ internal sealed class ModList : Canvas
         CardsDrawn++;
         _shown[c.M.Id] = c.Sig;
         if (!CacheEnabled) { DrawItem(g, c, r.X, r.Y); return; }
-        // тень выходит за края картинки — её рисуем вживую, а в углах картинки она уже есть
-        if ((c.Sel || c.Hover) && Theme.Spec.Shadows) Theme.Shadow(g, r, CardRadius(c), Px(7), c.Sel ? 20 : 12);
+        float hv = 0f;
+        bool fading = false;
+        if (_hoverFx.Count > 0 && !c.Sel) { hv = HoverFx(c.M.Id, out fading); fading &= hv > 0.004f && hv < 0.996f; }
+        var im = g.InterpolationMode; var pm = g.PixelOffsetMode; var cm = g.CompositingMode;
+        g.InterpolationMode = InterpolationMode.NearestNeighbor;
+        g.PixelOffsetMode = PixelOffsetMode.Half;
+        var dst = new Rectangle(r.X, r.Y, c.W, c.H);
+        if (fading)
+        {   // переход наведения: строка «в покое», поверх неё — «под мышью» с прозрачностью hv
+            var off = c.Hover ? WithHover(c, false) : c;
+            var on = c.Hover ? c : WithHover(c, true);
+            if (Theme.Spec.Shadows) Theme.Shadow(g, r, CardRadius(c), Px(7), (int)Math.Round(12 * hv));
+            var b0 = CardBitmap(off);
+            g.CompositingMode = CompositingMode.SourceCopy;
+            g.DrawImage(b0, dst, 0, 0, c.W, c.H, GraphicsUnit.Pixel);
+            var b1 = CardBitmap(on);
+            g.CompositingMode = CompositingMode.SourceOver;
+            using var ia = new ImageAttributes();
+            ia.SetColorMatrix(new ColorMatrix { Matrix33 = hv });
+            g.DrawImage(b1, dst, 0, 0, c.W, c.H, GraphicsUnit.Pixel, ia);
+        }
+        else
+        {
+            // тень выходит за края картинки — её рисуем вживую, а в углах картинки она уже есть
+            if ((c.Sel || c.Hover) && Theme.Spec.Shadows) Theme.Shadow(g, r, CardRadius(c), Px(7), c.Sel ? 20 : 12);
+            var bmp = CardBitmap(c);
+            g.CompositingMode = CompositingMode.SourceCopy;
+            g.DrawImage(bmp, dst, 0, 0, c.W, c.H, GraphicsUnit.Pixel);
+        }
+        g.InterpolationMode = im; g.PixelOffsetMode = pm; g.CompositingMode = cm;
+    }
+
+    /// Готовая картинка карточки из кэша (или нарисовать и запомнить).
+    private Bitmap CardBitmap(CardInfo c)
+    {
         if (!_cache.TryGetValue(c.Sig, out var e))
         {
             CacheMisses++;
@@ -1268,12 +1353,15 @@ internal sealed class ModList : Canvas
         }
         else CacheHits++;
         e.Used = ++_clock;
-        var im = g.InterpolationMode; var pm = g.PixelOffsetMode; var cm = g.CompositingMode;
-        g.InterpolationMode = InterpolationMode.NearestNeighbor;
-        g.PixelOffsetMode = PixelOffsetMode.Half;
-        g.CompositingMode = CompositingMode.SourceCopy;
-        g.DrawImage(e.Bmp, new Rectangle(r.X, r.Y, c.W, c.H), 0, 0, c.W, c.H, GraphicsUnit.Pixel);
-        g.InterpolationMode = im; g.PixelOffsetMode = pm; g.CompositingMode = cm;
+        return e.Bmp;
+    }
+
+    /// Та же карточка, но с наведением / без (для плавного перехода).
+    private CardInfo WithHover(CardInfo c, bool on)
+    {
+        _forceHover = (c.M.Id, on);
+        try { return Info(c.M, c.W, c.Index); }
+        finally { _forceHover = null; }
     }
 
     // ── картинка карточки для кэша рисуется в DIB-секции через HDC — как буфер WinForms на экране:

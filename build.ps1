@@ -142,6 +142,12 @@ if ($Package) {
     & $csc @a
     if ($LASTEXITCODE -ne 0) { throw 'Установщик не собрался' }
     Write-Host ('[package] {0} ({1:N1} МБ)' -f $setup, ((Get-Item $setup).Length / 1MB)) -ForegroundColor Green
+    # Файлы для релиза на GitHub (тег v<версия>): менеджер находит его сам и обновляется из окна —
+    # SR2ModLauncher.exe + SR2ModManager.dll для компактной сборки, установщик — для сборки со встроенной средой .NET.
+    $rel = Join-Path $stage 'release'
+    New-Item -ItemType Directory -Force $rel | Out-Null
+    Copy-Item $setup, "$stage\launcher\SR2ModLauncher.exe", "$stage\plugin\SR2ModManager.dll" $rel -Force
+    Write-Host "[package] для релиза GitHub v${ver}: $rel (SR2ModManager_Setup.exe, SR2ModLauncher.exe, SR2ModManager.dll)" -ForegroundColor Green
 }
 
 if ($Install) {

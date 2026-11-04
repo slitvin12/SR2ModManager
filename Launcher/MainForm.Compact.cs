@@ -244,7 +244,7 @@ internal sealed partial class MainForm
         var profiles = _m.Cfg.Profiles;
         var (shown, modified) = SideProfile();
         // наборы не помещаются вместе с разделами — последние уходят в «Ещё…»
-        int sectionsH = P(25.5f) + P(27.5f) + 4 * pitch + rowH / 2 + P(10);
+        int sectionsH = P(25.5f) + P(27.5f) + (SideSections(v).Length - 1) * pitch + rowH / 2 + P(10);
         int fit = Math.Max(1, (H - P(38) - sectionsH) / pitch);
         int rows = profiles.Count <= fit ? profiles.Count : Math.Max(0, fit - 1);
         int y = P(38);
@@ -343,6 +343,7 @@ internal sealed partial class MainForm
     {
         int P(float x) => v.Px(x);
         int cat = CountIn(CatalogFilter.Catalog), saves = SavesCount();
+        int webUps = _m.Updates.Values.Count(u => u.Online != null);
         bool inCat = _filterKind == CatalogFilter.Catalog;
         return new (string, VIcon, string, string, bool, Action<Rectangle>, string, Action<Rectangle>?)[]
         {
@@ -350,6 +351,8 @@ internal sealed partial class MainForm
                 "Установленные моды; вкладки сверху — все, включённые, выключенные, с проблемами, с обновлениями", null),
             ("s:cat", VIcon.Download, "Каталог и обновления", cat > 0 ? cat.ToString() : "", inCat, _ => SetFilter(CatalogFilter.Catalog),
                 "Моды, доступные для установки, и новые версии установленных — из ModManager\\Library, «Загрузок» и своих папок", null),
+            ("s:online", VIcon.Search, "Моды из интернета", webUps > 0 ? webUps.ToString() : "", false, _ => OpenOnline(),
+                "Nexus Mods и GitHub: поиск, описания, картинки, установка и обновление в один щелчок (Ctrl+D)" + (webUps > 0 ? "\nНовых версий в интернете: " + webUps : ""), null),
             ("s:saves", VIcon.Archive, "Бэкапы сейвов", saves > 0 ? saves.ToString() : "", false, r => { _menuAnchor = (_side, new Point(r.Right + P(4), r.Y)); SavesMenu(); },
                 "Сохранить сейвы игры в zip (с проверкой SHA-256) или восстановить из бэкапа", null),
             ("s:log", VIcon.Doc, "Журнал игры", "", false, _ => ShowDockTab(DockTab.Logs),
@@ -537,11 +540,22 @@ internal sealed partial class MainForm
         Menus.Add(menu, "Запускать через Steam", exe ? "" : Theme.GCheck, () => SetLaunchVia(false));
         Menus.Add(menu, "Запускать напрямую (SlimeRancher2.exe)", exe ? Theme.GCheck : "", () => SetLaunchVia(true));
         Menus.Separator(menu);
+        Menus.Add(menu, "После запуска — в трей, вернуться после игры", _ui.ReturnAfterGame ? Theme.GCheck : "", ToggleReturnAfterGame);
+        Menus.Separator(menu);
         Menus.Add(menu, run ? "Запланировать без запуска" : "Применить без запуска", run ? Theme.GClock : Theme.GSave, () => Commit(false),
             run ? Dirty() : _m.ChangeCount > 0, null, "Ctrl+S");
         Menus.Add(menu, "Сбросить отметки", Theme.GUndo, ResetChanges, _m.ChangeCount > 0 || PendingDiff().Count > 0);
         if (PendingDiff().Count > 0) Menus.Add(menu, "Отменить план", Theme.GCancel, CancelPlan);
         menu.Show(_split, new Point(_split.Width, _split.Height + _root.Px(4)), ToolStripDropDownDirection.BelowLeft);
+    }
+
+    private void ToggleReturnAfterGame()
+    {
+        _ui.ReturnAfterGame = !_ui.ReturnAfterGame;
+        SaveUi();
+        Toast(Tone.Ok, _ui.ReturnAfterGame
+            ? "После «Играть» менеджер спрячется в трей и вернётся, когда игра закроется, — с итогом: ошибки модов в журнале, вылет."
+            : "После «Играть» менеджер закрывается, как раньше.");
     }
 
     private void SetLaunchVia(bool exe)
@@ -557,6 +571,15 @@ internal sealed partial class MainForm
     {
         _menu?.Dispose();
         var menu = _menu = Menus.Create(this);
+        Menus.Add(menu, "Возвращаться в менеджер после игры", _ui.ReturnAfterGame ? Theme.GCheck : "", ToggleReturnAfterGame);
+        Menus.Add(menu, "Проверять обновления менеджера при запуске", _ui.CheckUpdates ? Theme.GCheck : "", () =>
+        {
+            _ui.CheckUpdates = !_ui.CheckUpdates; SaveUi();
+            Toast(Tone.Ok, _ui.CheckUpdates ? "Новая версия менеджера будет видна в окне сразу после запуска." : "Обновления менеджера — только по кнопке «Проверить обновления».");
+        });
+        Menus.Add(menu, "Проверить обновления менеджера (v" + AppVersion + ")", Theme.GSync, () => _ = CheckSelfUpdate(true), _hub != null);
+        Menus.Add(menu, "Моды из интернета: Nexus Mods и GitHub…", Theme.GSearch, () => BeginInvoke(new Action(() => OpenOnline())), _hub != null, null, "Ctrl+D");
+        Menus.Separator(menu);
         Menus.Add(menu, "Дизайн окна: «" + Theme.Spec.Name + "»…", Theme.GPalette, () => BeginInvoke(new Action(() => OpenDesignPicker())));
         Menus.Add(menu, "Следующий дизайн", Theme.GSync, NextDesign, true, null, "Ctrl+Shift+D");
         Menus.Add(menu, _dock.Collapsed ? "Развернуть нижнюю панель" : "Свернуть нижнюю панель", _dock.Collapsed ? Theme.GChevronUp : Theme.GChevronDown,

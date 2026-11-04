@@ -380,13 +380,15 @@ public sealed class UpdateInfo
     public string Kind = "";          // catalog — новый файл в каталоге; stored — новее среди старых копий; outdated — по журналу игры
     public ModEntry Source;           // для catalog: откуда ставить
     public BackupInfo Stored;         // для stored: какую копию вернуть
-    public string Reason = "";        // для outdated: что нашлось в журнале
-    public bool CanInstall => Source != null || Stored != null;
+    public string Reason = "";        // для outdated: что нашлось в журнале; для online — где («Nexus Mods», «GitHub»)
+    public object Online;             // для online: мод на Nexus/GitHub, откуда скачать новую версию (лаунчер)
+    public bool CanInstall => Source != null || Stored != null || Online != null;
 
     /// «в папке «Загрузки»: SlimeLive-0.7.zip», «среди сохранённых копий (…)», «в журнале игры: MissingMethodException».
     public string Where => Kind switch
     {
         "catalog" => "в папке «" + Source?.SourceLabel + "»: " + IOPath.GetFileName(Source?.Path ?? ""),
+        "online" => "на " + Reason,
         "stored" => "среди сохранённых копий (" + (Stored?.Where == "_replaced" ? "Disabled\\_replaced" : Stored?.FileName) + ")",
         _ => "в журнале игры: " + Reason,
     };

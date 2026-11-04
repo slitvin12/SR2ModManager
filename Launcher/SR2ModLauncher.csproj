@@ -8,7 +8,7 @@
     <RollForward>LatestMajor</RollForward>
     <AssemblyName>SR2ModLauncher</AssemblyName>
     <RootNamespace>SR2ModManager.Launcher</RootNamespace>
-    <Version>1.1.2</Version>
+    <Version>1.2.0</Version>
     <Product>SR2 Mod Manager</Product>
     <Description>Лаунчер модов Slime Rancher 2</Description>
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>

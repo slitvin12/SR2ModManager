@@ -197,6 +197,21 @@ static class UiTests
         check(small.Count > 0 && small.Count < 200 && small.All(l => l.StartsWith("[10:00:00.000] [Test] line ")) && small[^1].EndsWith(" 4999"),
             "хвост журнала: ограничение по байтам, обрезанная первая строка отброшена");
         check(MelonLogTail.ReadTail(Path.Combine(dir, "нет-такого.log")).Count == 0, "нет журнала — пустой хвост без исключения");
+        // дочитывание: игра дописывает строки — читается только новое, недописанная строка ждёт перевода строки
+        File.WriteAllText(log, "[10:00:00.000] [Test] start\r\n[10:00:01.000] [Test] a\r\n");
+        var first = MelonLogTail.ReadTail(log, out long end, out byte[] head);
+        File.AppendAllText(log, "[10:00:02.000] [Test] b\r\n  at Stack.Frame()\r\n[10:00:03.000] [Test] unfinished");
+        long pos = end;
+        var more = MelonLogTail.ReadAppended(log, ref pos, head);
+        var parsed = more == null ? new List<LogLine>() : MelonLogTail.ParseAll(more, MelonLogTail.ParseAll(first)[^1]);
+        check(first.Count == 2 && more != null && more.Count == 2 && more[0].EndsWith(" b") && parsed.Count == 2 && parsed[1].Continuation && parsed[1].Section == "Test",
+            "журнал дочитывается: только новые полные строки, продолжение стека — к своему сообщению");
+        File.AppendAllText(log, "\r\n");
+        var rest = MelonLogTail.ReadAppended(log, ref pos, head);
+        check(rest != null && rest.Count == 1 && rest[0].EndsWith(" unfinished"), "журнал дочитывается: строка без перевода строки — когда допишется");
+        File.WriteAllText(log, string.Concat(Enumerable.Repeat("[11:00:00.000] [Test] new run, longer than before ........................................\r\n", 4)));
+        long p2 = pos;
+        check(MelonLogTail.ReadAppended(log, ref p2, head) == null, "новый журнал (другое начало) — читается заново, а не дочитывается");
         File.WriteAllText(log, "");
         check(MelonLogTail.ReadTail(log).Count == 0, "пустой журнал — пустой хвост");
     }

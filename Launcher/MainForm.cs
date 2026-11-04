@@ -183,6 +183,7 @@ internal sealed partial class MainForm : Form
         _details.InstallRequested += InstallAvailable;
         _details.UpdateRequested += UpdateMod;
         _details.LinkRequested += url => Report(Shell.OpenLink(url));
+        if (render == null) _details.FindOnlineRequested += m => FindOnline(m);
         _details.EnableRequested += id => { _m.Sel[id] = true; var add = ModStore.AddMissingDependencies(_m.Mods, _m.Sel); Toast(Tone.Ok, "Включён " + _m.NameOf(id) + (add.Count > 0 ? " и " + Names(add) : "") + "."); RefreshUi(); };
         _details.RestoreRequested += RestoreBackup;
         _details.RevealRequested += m => Report(Shell.Reveal(m.Path));
@@ -240,6 +241,7 @@ internal sealed partial class MainForm : Form
         else
         {
             RestorePlacement();
+            InitOnline();
             Shown += (_, _) => OnShownFirst();
             FormClosing += OnClosingForm;
             // вернулись в окно (например, из браузера со скачанным модом) — пересмотреть каталог
@@ -273,6 +275,7 @@ internal sealed partial class MainForm : Form
         StartCompatCheck();
         if (_startupMessage != null) Toast(_startupMessage.StartsWith("Не удалось") ? Tone.Error : Tone.Ok, _startupMessage);
         if (_startupInstall.Length > 0) BeginInvoke(new Action(() => InstallFiles(_startupInstall)));
+        BeginInvoke(new Action(StartOnline));
     }
 
     // ───────── данные ─────────
@@ -673,6 +676,11 @@ internal sealed partial class MainForm : Form
             msg = emsg; tone = etone; glyph = etone == Tone.Error ? Theme.GError : Theme.GWarning;
             acts.AddRange(eacts);
         }
+        else if (TrySelfUpdateBanner(out var smsg, out var sacts))
+        {
+            msg = smsg; tone = Tone.Info; glyph = Theme.GDownload;
+            acts.AddRange(sacts);
+        }
         else if (string.IsNullOrEmpty(_m.PluginVersion) && Directory.Exists(_store.GameDir))
         {
             msg = "Плагин менеджера не найден в Plugins — панель модов в игре (F5) и запланированные изменения работать не будут. Переустановите менеджер (build.ps1 -Install).";
@@ -854,6 +862,8 @@ internal sealed partial class MainForm : Form
         {
             try { _store.LaunchGame(_m.Cfg.LaunchVia); }
             catch (Exception e) { Dialogs.Info(this, "Не удалось запустить игру", e.Message, Tone.Error); return; }
+            // окно — в трей и обратно после выхода из игры: итог сессии, ошибки модов в журнале
+            if (_ui.ReturnAfterGame && _render == null) { HideForGame(); return; }
             _closingAfterLaunch = true;
             Close();
             return;
@@ -1111,6 +1121,7 @@ internal sealed partial class MainForm : Form
     private void UpdateMod(ModEntry m, UpdateInfo u)
     {
         if (_busy || m == null || m.Available || u == null || !u.CanInstall) return;
+        if (u.Online != null) { UpdateOnline(m, u); return; }
         string id = m.Id, name = m.DisplayName, old = m.Version;
         if (!BackupSavesBefore("обновление " + name + (string.IsNullOrEmpty(old) ? "" : " v" + old) + " → v" + u.Version, out string saved)) return;
         ApplyResult r;
@@ -1136,11 +1147,14 @@ internal sealed partial class MainForm : Form
         var ups = _m.Updates.Values.Where(u => u.CanInstall && _m.Find(u.Id) != null).OrderBy(u => _m.NameOf(u.Id)).ToList();
         if (ups.Count == 0) return;
         if (ups.Count == 1) { UpdateMod(_m.Find(ups[0].Id)!, ups[0]); return; }
+        var online = ups.Where(u => u.Online != null).ToList();
         string list = string.Join("\n", ups.Select(u => $"• {_m.NameOf(u.Id)}: " + (string.IsNullOrEmpty(u.Current) ? "" : $"v{u.Current} → ") + $"v{u.Version} ({u.Where})"));
         if (Dialogs.Ask(this, "Обновить " + Theme.Count(ups.Count, "мод", "мода", "модов") + "?",
                 list + "\n\nТекущие версии сохранятся в Mods\\Disabled\\_replaced — любую можно вернуть в подробностях мода (раздел «Старые версии»). Перед обновлением сейвы игры сохранятся в бэкап.",
                 new[] { "Обновить все", "Отмена" }, 0, Tone.Info, 1) != 0) return;
         if (!BackupSavesBefore("обновление: " + string.Join(", ", ups.Select(u => _m.NameOf(u.Id) + " → v" + u.Version)), out string saved)) return;
+        ups = ups.Where(u => u.Online == null).ToList();
+        if (ups.Count == 0) { UpdateOnlineAll(online); return; }
         var all = new ApplyResult();
         _busy = true;
         try
@@ -1156,6 +1170,7 @@ internal sealed partial class MainForm : Form
         }
         finally { _busy = false; }
         AfterInstall(all, "Обновлено: " + string.Join(", ", ups.Select(u => _m.NameOf(u.Id) + " v" + u.Version)) + "." + saved);
+        if (online.Count > 0) UpdateOnlineAll(online); // с Nexus/GitHub — следом, со своим итогом
     }
 
     // ───────── профили (наборы) ─────────
@@ -1279,6 +1294,12 @@ internal sealed partial class MainForm : Form
         string? ud = _store.UserDataDirFor(m);
         Menus.Add(menu, "Открыть настройки мода (UserData)", Theme.GSettings, () => { if (ud != null) Report(Shell.OpenFolder(ud)); }, ud != null);
         if (web) Menus.Add(menu, "Страница мода", Theme.GOpen, () => Report(Shell.OpenLink(m.Link)));
+        if (_hub != null)
+        {
+            var om = _hub.Match(m);
+            Menus.Add(menu, om != null ? "Открыть на " + om.SourceName + " (в менеджере)" : "Найти в интернете (Nexus, GitHub)", Theme.GSearch, () => FindOnline(m));
+        }
+        Menus.Add(menu, "Журнал этого мода", Theme.GDoc, ForMod(m.Id, ShowLogFor), _m.LogFor(m) != null);
         Menus.Separator(menu);
         Menus.Add(menu, "Удалить в корзину…", Theme.GDelete, () => DeleteMod(m), true, Theme.CoralText, "Del");
         menu.Show(_list, pt);
@@ -1295,6 +1316,7 @@ internal sealed partial class MainForm : Form
 
     private void AddMoreItems(ContextMenuStrip menu)
     {
+        Menus.Add(menu, "Скачать моды из интернета (Nexus, GitHub)…", Theme.GSearch, () => BeginInvoke(new Action(() => OpenOnline())), _hub != null, null, "Ctrl+D");
         Menus.Add(menu, "Установить мод из файла…", Theme.GDownload, PickInstall, true, null, "Ctrl+O");
         Menus.Add(menu, "Обновить список", Theme.GRefresh, () => { Reload(true); StartCatalogScan(); Toast(Tone.Ok, "Список обновлён."); }, true, null, "F5");
         Menus.Separator(menu);
@@ -1318,6 +1340,7 @@ internal sealed partial class MainForm : Form
         Menus.Add(menu, "Папка журналов MelonLoader\\Logs", Theme.GFolder, () => Report(Shell.OpenFolder(MelonLogsDir)), Directory.Exists(MelonLogsDir));
         Menus.Add(menu, "Журнал менеджера", Theme.GHistory, () => Report(Shell.Open(_store.LogPath)), File.Exists(_store.LogPath));
         Menus.Separator(menu);
+        Menus.Add(menu, "Проверить обновления менеджера (v" + AppVersion + ")", Theme.GSync, () => _ = CheckSelfUpdate(true), _hub != null);
         Menus.Add(menu, "О менеджере и горячие клавиши", Theme.GInfo, About);
     }
 
@@ -1329,7 +1352,7 @@ internal sealed partial class MainForm : Form
             "↑ ↓ — выбор мода, Del — удалить в корзину\n" +
             "Ctrl+F или / — поиск (Esc — очистить, Enter или ↓ — к списку), можно просто начать печатать\n" +
             "Ctrl+K — все команды (применить, сбросить, включить или выключить все, установка, наборы, папки)\n" +
-            "F5 — обновить список, Ctrl+O — установить мод из файла\n" +
+            "F5 — обновить список, Ctrl+O — установить мод из файла, Ctrl+D — моды из интернета (Nexus Mods, GitHub)\n" +
             "Ctrl+S — применить, Ctrl+Enter — применить и играть\n" +
             "Перетащите .dll или .zip в окно — мод установится сам\n" +
             "Доступные моды и новые версии ищутся в ModManager\\Library и «Загрузках» (за 60 дней);\n" +
@@ -1366,6 +1389,12 @@ internal sealed partial class MainForm : Form
     private void Tick()
     {
         _tick++;
+        if (_hiddenForGame)
+        {
+            WatchGame();
+            if (_hiddenForGame && !Visible) return; // окно в трее до конца игры
+        }
+        if (_browserWaits.Count > 0 && _tick % 2 == 0) CheckBrowserDownloads();
         bool running = ModStore.IsGameRunning();
         if (running != _m.GameRunning)
         {
@@ -1394,9 +1423,11 @@ internal sealed partial class MainForm : Form
             catch { }
         }
         // вкладка «Логи» — хвост Latest.log, пока игра пишет журнал (проверка — размер и время файла)
-        if (_tick % 2 == 0 && LoadLogTail())
+        // открыт журнал и игра пишет — каждый тик (дочитываются только новые строки), иначе — через тик; свёрнутое окно ждёт
+        bool liveLog = running && _dock.Active == DockTab.Logs && !_dock.Collapsed;
+        if (WindowState != FormWindowState.Minimized && (liveLog || _tick % 2 == 0) && LoadLogTail())
         {
-            RefreshDock();
+            RefreshLogsOnly();
             if (_dock.Active == DockTab.Logs) SyncDockTools();
         }
         if (_toastUntil != default && DateTime.Now >= _toastUntil) { _toastUntil = default; UpdateStatus(); }
@@ -1413,7 +1444,7 @@ internal sealed partial class MainForm : Form
     private void OnDebounce()
     {
         _debounce.Stop();
-        if (_busy || Application.OpenForms.Count > 1 || (_menu != null && _menu.Visible)) { _debounce.Start(); return; }
+        if (_busy || Application.OpenForms.Cast<Form>().Count(f => f != _onlineForm) > 1 || (_menu != null && _menu.Visible)) { _debounce.Start(); return; }
         Reload(true);
     }
 
@@ -1451,6 +1482,7 @@ internal sealed partial class MainForm : Form
             case Keys.Control | Keys.Enter: Commit(true); return true;
             case Keys.Control | Keys.S: if (_apply.Enabled) Commit(false); return true;
             case Keys.Control | Keys.O: PickInstall(); return true;
+            case Keys.Control | Keys.D: OpenOnline(); return true;
             case Keys.Control | Keys.Shift | Keys.D: NextDesign(); return true;
             case Keys.Control | Keys.J: SetDockCollapsed(!_dock.Collapsed); return true;
             case Keys.Control | Keys.D1: case Keys.Control | Keys.NumPad1: ShowDockTab(DockTab.Problems, true); return true;

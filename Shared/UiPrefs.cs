@@ -36,6 +36,16 @@ public sealed class UiPrefs
     [JsonPropertyName("logErrorsOnly")] public bool LogErrorsOnly { get; set; }
     [JsonPropertyName("logSelectedOnly")] public bool LogSelectedOnly { get; set; }
     [JsonPropertyName("hooksSelectedOnly")] public bool HooksSelectedOnly { get; set; }
+    /// «Играть»: окно прячется в трей и возвращается, когда игра закроется (false — лаунчер закрывается, как раньше).
+    [JsonPropertyName("returnAfterGame")] public bool ReturnAfterGame { get; set; } = true;
+    /// Проверять новые версии менеджера на GitHub при запуске.
+    [JsonPropertyName("checkUpdates")] public bool CheckUpdates { get; set; } = true;
+    /// Версия менеджера, о которой просили больше не напоминать.
+    [JsonPropertyName("skipVersion")] public string? SkipVersion { get; set; }
+    /// Свои репозитории GitHub с модами («owner/repo») — в окне «Моды из интернета» рядом с найденными.
+    [JsonPropertyName("githubRepos")] public List<string>? GitHubRepos { get; set; }
+    /// Журнал: какой файл смотреть ("" — Latest.log; иначе имя файла из MelonLoader\Logs).
+    [JsonPropertyName("logFile")] public string? LogFile { get; set; }
 
     [JsonIgnore] public DesignKind DesignKind { get => ParseDesign(Design) ?? DesignKind.Compact; set => Design = Key(value); }
     [JsonIgnore] public ModColumn SortColumn { get => ParseColumn(Sort); set => Sort = value == ModColumn.None ? "" : Key(value); }
@@ -293,6 +303,70 @@ public static class MelonLogTail
         return res;
     }
 
+    /// Хвост для дочитывания: только полные строки (недописанная последняя — в следующий раз), end — байт после них,
+    /// head — начало файла (по нему видно, что игра начала новый журнал, даже если он успел стать длиннее старого).
+    public static List<string> ReadTail(string path, out long end, out byte[] head, int maxLines = 3000, int maxBytes = 768 * 1024)
+    {
+        end = -1; head = Array.Empty<byte>();
+        var res = new List<string>();
+        try
+        {
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            head = ReadHead(fs);
+            long len = fs.Length;
+            long from = Math.Max(0, len - maxBytes);
+            fs.Seek(from, SeekOrigin.Begin);
+            var buf = new byte[len - from];
+            int n = 0, r;
+            while (n < buf.Length && (r = fs.Read(buf, n, buf.Length - n)) > 0) n += r;
+            int last = n == 0 ? -1 : Array.LastIndexOf(buf, (byte)'\n', n - 1);
+            end = from + last + 1;
+            if (last < 0) return res;
+            var lines = SplitLines(new UTF8Encoding(false).GetString(buf, 0, last + 1));
+            if (from > 0 && lines.Count > 0) lines.RemoveAt(0);   // первая строка обрезана посередине
+            res = lines.Count > maxLines ? lines.GetRange(lines.Count - maxLines, maxLines) : lines;
+        }
+        catch { end = -1; }
+        return res;
+    }
+
+    /// Дочитать полные строки, дописанные после байта from. null — журнал начат заново (другое начало, стал короче)
+    /// или дописано слишком много: тогда хвост читается целиком.
+    public static List<string>? ReadAppended(string path, ref long from, byte[] head, int maxBytes = 768 * 1024)
+    {
+        try
+        {
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            long len = fs.Length;
+            if (from < 0 || len < from || len - from > maxBytes || head.Length == 0 || !ReadHead(fs, head.Length).AsSpan().SequenceEqual(head)) return null;
+            fs.Seek(from, SeekOrigin.Begin);
+            var buf = new byte[len - from];
+            int n = 0, r;
+            while (n < buf.Length && (r = fs.Read(buf, n, buf.Length - n)) > 0) n += r;
+            int last = n == 0 ? -1 : Array.LastIndexOf(buf, (byte)'\n', n - 1);
+            if (last < 0) return new List<string>();              // строка ещё пишется
+            from += last + 1;
+            return SplitLines(new UTF8Encoding(false).GetString(buf, 0, last + 1));
+        }
+        catch { return null; }
+    }
+
+    private static byte[] ReadHead(FileStream fs, int max = 160)
+    {
+        var b = new byte[(int)Math.Min(max, fs.Length)];
+        fs.Seek(0, SeekOrigin.Begin);
+        int n = 0, r;
+        while (n < b.Length && (r = fs.Read(b, n, b.Length - n)) > 0) n += r;
+        return n == b.Length ? b : b[..n];
+    }
+
+    private static List<string> SplitLines(string text)
+    {
+        var lines = text.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n').ToList();
+        while (lines.Count > 0 && lines[^1].Length == 0) lines.RemoveAt(lines.Count - 1);
+        return lines;
+    }
+
     public static LogLine Parse(string raw)
     {
         string line = (raw ?? "").TrimEnd('\r', '\n', ' ');
@@ -322,10 +396,12 @@ public static class MelonLogTail
     }
 
     /// Разобрать строки; продолжения (стек вызовов) получают уровень и раздел своего сообщения.
-    public static List<LogLine> ParseAll(IEnumerable<string> lines)
+    public static List<LogLine> ParseAll(IEnumerable<string> lines) => ParseAll(lines, null);
+
+    /// head — последнее сообщение уже разобранной части (для продолжений в начале дописанного куска).
+    public static List<LogLine> ParseAll(IEnumerable<string> lines, LogLine? head)
     {
         var res = new List<LogLine>();
-        LogLine? head = null;
         foreach (var raw in lines)
         {
             var l = Parse(raw);

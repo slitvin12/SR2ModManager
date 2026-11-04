@@ -33,14 +33,35 @@ internal sealed class DetailsView : Canvas
     public event Action<ModEntry>? InstallRequested;
     public event Action<ModEntry, UpdateInfo>? UpdateRequested;
     public event Action<string>? LinkRequested;
+    /// «Найти в интернете» / «Открыть в окне загрузок»: страница мода на Nexus Mods или GitHub в окне менеджера.
+    public event Action<ModEntry>? FindOnlineRequested;
 
-    public DetailsView(Model m) { _m = m; }
+    private readonly Tween _fade = new(1f);   // другой мод — содержимое мягко проявляется
+    private Rectangle _fadeClip;
+    private Color _fadeBg;
+    private SmoothScroll? _smooth;
+
+    public DetailsView(Model m) { _m = m; SmoothHover = true; }
+
+    private SmoothScroll Smooth => _smooth ??= new SmoothScroll(this, () => _scroll, v =>
+    {
+        _scroll = v;
+        Invalidate();
+        Update();
+        var p = PointToClient(MousePosition);
+        if (ClientRectangle.Contains(p)) UpdateHover(p);
+    }, () => Math.Max(0, _contentH - _viewH));
 
     /// repaint = false — перерисовать, только если сменился сам мод или его копии/папка настроек.
     public void ShowMod(ModEntry? m, List<BackupInfo> backups, string? userData, bool repaint = true)
     {
         bool same = ReferenceEquals(m, Mod) && ReferenceEquals(backups, _backups) && string.Equals(userData, _userData);
-        if (!string.Equals(m?.Id, Mod?.Id, StringComparison.OrdinalIgnoreCase)) _scroll = 0;
+        if (!string.Equals(m?.Id, Mod?.Id, StringComparison.OrdinalIgnoreCase))
+        {
+            _smooth?.Stop();
+            _scroll = 0;
+            if (m != null && Mod != null && IsHandleCreated && Visible) { _fade.Snap(0.3f); _fade.To(1f, 200, this); }
+        }
         Mod = m; _backups = backups; _userData = userData;
         if (repaint || !same) Invalidate();
     }
@@ -82,8 +103,8 @@ internal sealed class DetailsView : Canvas
         {
             int cw = Theme.PillWidth(c.Text, Theme.ButtonFont, h, c.Glyph != null);
             if (cx + cw > x + w && cx > x) { cx = x; y += h + Px(6); }
-            bool hover = c.Act != null && IsHover(c.Key);
-            var r = Theme.Pill(g, cx, y, h, c.Text, Theme.ButtonFont, hover ? Theme.Mix(c.Bg, Theme.Navy, 0.06f) : c.Bg, c.Fg, c.Glyph);
+            float hover = c.Act != null ? Hot(c.Key) : 0f;
+            var r = Theme.Pill(g, cx, y, h, c.Text, Theme.ButtonFont, Theme.Mix(c.Bg, Theme.Mix(c.Bg, Theme.Navy, 0.06f), hover), c.Fg, c.Glyph);
             AddHit(r, c.Key, c.Act, c.Tip, null, c.Act != null);
             cx += cw + Px(6);
             any++;
@@ -112,18 +133,19 @@ internal sealed class DetailsView : Canvas
     {
         var (w, h) = ActionW(text, glyph);
         var r = new Rectangle(x, y, w, h);
-        bool hv = IsHover(key), dn = IsDown(key);
+        float hv = Hot(key);
+        bool dn = IsDown(key);
         if (primary)
         {
-            Theme.FillRound(g, r, Theme.Radius(h, S), dn ? Theme.TealText : hv ? Theme.TealDark : Theme.Teal);
+            Theme.FillRound(g, r, Theme.Radius(h, S), dn ? Theme.TealText : Theme.Mix(Theme.Teal, Theme.TealDark, hv));
             Theme.Glyph(g, glyph, new Rectangle(x + Px(14), y, Px(16), h), Color.White);
             Theme.Text(g, text, Theme.ButtonFont, new Rectangle(x + Px(36), y, w - Px(44), h), Color.White);
             AddHit(r, key, act, tip);
             return r;
         }
-        Color bg = danger ? (hv ? Theme.CoralTint : Theme.Paper) : dn ? Theme.BeigeDark : hv ? Theme.Beige : Theme.Paper;
+        Color bg = danger ? Theme.Mix(Theme.Paper, Theme.CoralTint, hv) : dn ? Theme.BeigeDark : Theme.Mix(Theme.Paper, Theme.Beige, hv);
         Theme.FillRound(g, r, Theme.Radius(h, S), bg);
-        Theme.StrokeRound(g, r, Theme.Radius(h, S), danger ? (hv ? Theme.Coral : Theme.Line) : hv ? Theme.LineDark : Theme.Line, Math.Max(1f, S));
+        Theme.StrokeRound(g, r, Theme.Radius(h, S), danger ? Theme.Mix(Theme.Line, Theme.Coral, hv) : Theme.Mix(Theme.Line, Theme.LineDark, hv), Math.Max(1f, S));
         Color fg = danger ? Theme.CoralText : Theme.Navy;
         Theme.Glyph(g, glyph, new Rectangle(x + Px(14), y, Px(16), h), danger ? Theme.Coral : Theme.NavySoft);
         Theme.Text(g, text, Theme.ButtonFont, new Rectangle(x + Px(36), y, w - Px(44), h), fg);
@@ -149,8 +171,9 @@ internal sealed class DetailsView : Canvas
         {
             int bw = Theme.Measure(button, Theme.ButtonFont).Width + Px(34);
             var br = new Rectangle(tx, y + pad + Px(22) + th + Px(10), bw, bh);
-            bool hv = IsHover(key), dn = IsDown(key);
-            Theme.FillRound(g, br, bh / 2f, dn ? Theme.Mix(accent, Theme.Navy, 0.3f) : hv ? Theme.Mix(accent, Theme.Navy, 0.15f) : accent);
+            float hv = Hot(key);
+            bool dn = IsDown(key);
+            Theme.FillRound(g, br, bh / 2f, dn ? Theme.Mix(accent, Theme.Navy, 0.3f) : Theme.Mix(accent, Theme.Navy, 0.15f * hv));
             Theme.Text(g, button, Theme.ButtonFont, br, Color.White, TextFormatFlags.HorizontalCenter);
             AddHit(br, key, act, tip);
         }
@@ -225,6 +248,14 @@ internal sealed class DetailsView : Canvas
 
     protected override void Draw(Graphics g)
     {
+        _fadeClip = Rectangle.Empty;
+        DrawContent(g);
+        float f = _fade.Value;
+        if (f < 1f && !_fadeClip.IsEmpty) { using var b = new SolidBrush(Theme.Alpha(_fadeBg, (int)((1f - f) * 255))); g.FillRectangle(b, _fadeClip); }
+    }
+
+    private void DrawContent(Graphics g)
+    {
         // в нижней панели (Framed = false) рамку рисует сама панель — здесь только содержимое
         var card = Framed ? new Rectangle(Px(2), Px(3), Width - Px(4), Height - Px(5)) : new Rectangle(-Px(6), -Px(8), Width + Px(12), Height + Px(10));
         if (Framed)
@@ -249,6 +280,7 @@ internal sealed class DetailsView : Canvas
         _scroll = Math.Clamp(_scroll, 0, Math.Max(0, _contentH - _viewH));
         var clip = new Rectangle(card.X + Px(1), card.Y + Px(6), card.Width - Px(2), card.Height - Px(12));
         g.SetClip(clip);
+        _fadeClip = clip; _fadeBg = Framed ? Theme.Paper : BackColor;
         int x = inner.X, w = inner.Width, y = inner.Y - _scroll;
         bool on = _m.On(m.Id);
 
@@ -345,7 +377,19 @@ internal sealed class DetailsView : Canvas
         bool noDesc = string.IsNullOrWhiteSpace(m.Description);
         string desc = noDesc ? "Описания нет. Его можно дописать в UserData\\ModManager\\profiles.json → «descriptions»." : m.Description;
         var km = KnownMods.Find(m.Name, m.AssemblyName, m.Id);
-        var art = km != null ? NexusArt.Picture(km.NexusId) : null;
+        Image? art = km != null ? NexusArt.Picture(km.NexusId) : null;
+        // нет встроенной картинки или описания — со страницы мода на Nexus Mods / GitHub (кэш окна «Моды из интернета»)
+        var om = OnlineHub.Instance?.Match(m);
+        bool webArt = false, webDesc = false;
+        if (om != null)
+        {
+            if (art == null)
+            {
+                art = OnlineHub.Instance!.TryImage(om.Picture.Length > 0 ? om.Picture : om.Thumb, Invalidate);
+                webArt = art != null;
+            }
+            if (noDesc && om.Summary.Trim().Length > 0) { desc = om.Summary.Trim(); noDesc = false; webDesc = true; }
+        }
         if (art != null)
         {
             int aw = Math.Min(Px(208), w * 40 / 100);
@@ -353,12 +397,15 @@ internal sealed class DetailsView : Canvas
             if (!side) aw = Math.Min(w, Px(320));
             var ar = new Rectangle(x, y + Px(2), aw, aw * 9 / 16);
             DrawArt(g, art, ar);
-            AddHit(ar, "art", () => LinkRequested?.Invoke(km!.Url), "Страница мода на Nexus Mods (" + km!.Url + ")");
+            string page = km != null && !webArt ? km.Url : om!.Page;
+            AddHit(ar, "art", () => { if (FindOnlineRequested != null) FindOnlineRequested(m); else LinkRequested?.Invoke(page); },
+                "Страница мода: картинки, описание, файлы (" + page + ")");
             int tx = side ? ar.Right + Px(16) : x, tw = side ? w - aw - Px(16) : w, ty = side ? y : ar.Bottom + Px(10);
             int th = Theme.WrapHeight(desc, Theme.Body, tw);
             Theme.Wrap(g, desc, Theme.Body, new Rectangle(tx, ty, tw, th + Px(2)), noDesc ? Theme.Hint : Theme.Navy);
             ty += th;
-            string src = !noDesc && m.Description == km.Desc ? "Описание и картинка — со страницы мода на Nexus Mods" : "Картинка — со страницы мода на Nexus Mods";
+            string where = webArt || webDesc ? om!.SourceName : "Nexus Mods";
+            string src = webDesc || (km != null && !noDesc && m.Description == km.Desc) ? "Описание и картинка — со страницы мода на " + where : "Картинка — со страницы мода на " + where;
             int sh = Theme.WrapHeight(src, Theme.Small, tw);
             Theme.Wrap(g, src, Theme.Small, new Rectangle(tx, ty + Px(6), tw, sh + Px(2)), Theme.Hint);
             ty += Px(6) + sh;
@@ -368,7 +415,14 @@ internal sealed class DetailsView : Canvas
         {
             int dh = Theme.WrapHeight(desc, Theme.Body, w);
             Theme.Wrap(g, desc, Theme.Body, new Rectangle(x, y, w, dh + Px(2)), noDesc ? Theme.Hint : Theme.Navy);
-            y += dh + Px(14);
+            y += dh;
+            if (webDesc)
+            {
+                string src = "Описание — со страницы мода на " + om!.SourceName;
+                Theme.Text(g, src, Theme.Small, new Rectangle(x, y + Px(4), w, Px(18)), Theme.Hint);
+                y += Px(22);
+            }
+            y += Px(14);
         }
 
         // ── не установлен / есть новая версия / устарел
@@ -489,6 +543,9 @@ internal sealed class DetailsView : Canvas
             }
         }
 
+        // ── в интернете: страница на Nexus Mods / GitHub, откуда установлен, ссылки
+        y = WebPart(g, m, x, y, w);
+
         // ── файл (у доступного — откуда он)
         y = Section(g, avail ? "ИСТОЧНИК · " + m.SourceLabel.ToUpperInvariant() : "ФАЙЛ", x, y, w, "Показать в папке", () => RevealRequested?.Invoke(m));
         string rel = m.Path.StartsWith(_m.Store.GameDir, StringComparison.OrdinalIgnoreCase) ? m.Path.Substring(_m.Store.GameDir.Length).TrimStart('\\', '/') : m.Path;
@@ -536,6 +593,60 @@ internal sealed class DetailsView : Canvas
         return y;
     }
 
+    /// «В ИНТЕРНЕТЕ»: страница мода, откуда он установлен, ссылки на источник.
+    private int WebPart(Graphics g, ModEntry m, int x, int y, int w)
+    {
+        var hub = OnlineHub.Instance;
+        if (hub == null) return y;
+        var om = hub.Match(m);
+        ModOrigin? origin = hub.Origins.TryGetValue(m.Id, out var o) ? o : null;
+        bool canFind = FindOnlineRequested != null;
+        y = Section(g, "В ИНТЕРНЕТЕ" + (om != null ? " · " + om.SourceName.ToUpperInvariant() : ""), x, y, w,
+            canFind ? (om != null ? "Открыть в менеджере" : "Найти") : null, canFind ? () => FindOnlineRequested!(m) : null);
+        string line;
+        if (om != null)
+        {
+            line = om.Name + (om.Version.Length > 0 ? "  ·  v" + om.Version.TrimStart('v', 'V') : "") + (om.Author.Length > 0 ? "  ·  " + om.Author : "")
+                + (om.Updated != default ? "  ·  обновлён " + om.Updated.ToString("dd.MM.yyyy") : "");
+        }
+        else line = hub.Loading ? "Ищу мод на Nexus Mods и GitHub…" : "На Nexus Mods и GitHub не найден по названию — можно поискать вручную.";
+        int lh = Theme.WrapHeight(line, Theme.Body, w);
+        Theme.Wrap(g, line, Theme.Body, new Rectangle(x, y - Px(2), w, lh + Px(2)), om != null ? Theme.Navy : Theme.Hint);
+        y += lh + Px(4);
+        if (origin != null)
+        {
+            string ot = "Установлен отсюда: " + (origin.Source == "github" ? "GitHub" : "Nexus Mods")
+                + (origin.Version.Length > 0 ? " v" + origin.Version : "") + (origin.At != default ? ", " + origin.At.ToString("dd.MM.yyyy") : "")
+                + (origin.File.Length > 0 ? " (" + origin.File + ")" : "");
+            int oh = Theme.WrapHeight(ot, Theme.Small, w);
+            Theme.Wrap(g, ot, Theme.Small, new Rectangle(x, y, w, oh + Px(2)), Theme.Hint);
+            y += oh + Px(4);
+        }
+        y += Px(6);
+        var chips = new List<(string, Color, Color, string?, string, Action?, string?)>();
+        void Link(string text, string? url, string key, string? glyph = null)
+        {
+            if (!IsWebLink(url)) return;
+            string u = url!;
+            chips.Add((text, Theme.BlueTint, Theme.BlueText, glyph ?? Theme.GOpen, key, () => LinkRequested?.Invoke(u), u));
+        }
+        if (om != null)
+        {
+            Link(om.Source == "github" ? "Репозиторий" : "Страница мода", om.Page, "web:page");
+            Link(om.Source == "github" ? "Релизы" : "Файлы", om.FilesPage, "web:files", Theme.GDownload);
+            if (om.Source == "nexus") Link("Обсуждение", om.Page + "?tab=posts", "web:posts");
+            if (om.Source == "nexus") Link("Баги", om.Page + "?tab=bugs", "web:bugs", Theme.GBug);
+            if (om.Source == "github") Link("Issues", om.Page + "/issues", "web:issues", Theme.GBug);
+            Link("Автор", om.AuthorPage, "web:author");
+            if (hub.Twin(m) is { } tw) Link("Также на " + tw.SourceName, tw.Page, "web:twin");
+        }
+        if (IsWebLink(m.Link) && (om == null || !string.Equals(m.Link.TrimEnd('/'), om.Page.TrimEnd('/'), StringComparison.OrdinalIgnoreCase)))
+            Link("Ссылка из мода", m.Link, "web:own");
+        if (chips.Count > 0) y = Chips(g, x, y, w, chips);
+        else y += Px(4);
+        return y;
+    }
+
     /// Кнопки действий.
     private int ActionsPart(Graphics g, ModEntry m, int x, int y, int w, bool avail, UpdateInfo? upd)
     {
@@ -564,9 +675,7 @@ internal sealed class DetailsView : Canvas
     protected override void OnMouseWheel(MouseEventArgs e)
     {
         base.OnMouseWheel(e);
-        int before = _scroll;
-        _scroll = Math.Clamp(_scroll - e.Delta * Px(60) / 120, 0, Math.Max(0, _contentH - _viewH));
-        if (_scroll != before) { Invalidate(); Update(); UpdateHover(PointToClient(MousePosition)); }
+        Smooth.By(-e.Delta * Px(64) / 120);
     }
 
     protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); }

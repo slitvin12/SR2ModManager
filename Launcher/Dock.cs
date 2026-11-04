@@ -486,6 +486,17 @@ internal sealed class RowsView : Canvas
     /// После прокрутки пользователем: у конца — снова следить за новыми строками.
     private void UserScrolled() { ClampScroll(); if (StickToEnd) _stuck = AtEnd; }
 
+    private SmoothScroll? _smooth;
+    private SmoothScroll Smooth => _smooth ??= new SmoothScroll(this, () => _scroll, v =>
+    {
+        _scroll = v;
+        UserScrolled();
+        Invalidate();
+        Update();
+        var p = PointToClient(MousePosition);
+        if (ClientRectangle.Contains(p)) UpdateHover(p);
+    }, () => MaxScroll);
+
     private Rectangle RowRect(int i) => new(0, Pad + i * RowH - _scroll, Width - (HasBar ? BarW : 0), RowH);
 
     /// Новые строки. Выбранная строка (по Key) остаётся выбранной; у журнала прокрутка остаётся у конца.
@@ -494,13 +505,13 @@ internal sealed class RowsView : Canvas
         string? key = SelectedRow?.Key;
         _rows = rows;
         _sel = key == null ? -1 : rows.FindIndex(r => !r.Header && r.Key == key);
-        if (resetScroll) { _scroll = 0; _stuck = true; }
-        if (StickToEnd && _stuck) _scroll = MaxScroll;
+        if (resetScroll) { _smooth?.Stop(); _scroll = 0; _stuck = true; }
+        if (StickToEnd && _stuck && !(_smooth?.Running ?? false)) _scroll = MaxScroll;
         ClampScroll();
         Invalidate();
     }
 
-    public void ScrollToEnd() { _scroll = MaxScroll; _stuck = true; Invalidate(); }
+    public void ScrollToEnd() { _smooth?.Stop(); _scroll = MaxScroll; _stuck = true; Invalidate(); }
 
     private void ClampScroll() => _scroll = Math.Clamp(_scroll, 0, MaxScroll);
 
@@ -805,10 +816,7 @@ internal sealed class RowsView : Canvas
     protected override void OnMouseWheel(MouseEventArgs e)
     {
         base.OnMouseWheel(e);
-        int before = _scroll;
-        _scroll -= e.Delta * RowH * 3 / 120;
-        UserScrolled();
-        if (_scroll != before) { Invalidate(); Update(); UpdateHover(PointToClient(MousePosition)); }
+        Smooth.By(-e.Delta * RowH * 3 / 120);
     }
 
     protected override void OnMouseDown(MouseEventArgs e)
@@ -817,8 +825,8 @@ internal sealed class RowsView : Canvas
         if (e.Button == MouseButtons.Left && OnBar(e.Location))
         {
             var tr = ThumbRect();
-            if (tr.Contains(e.Location)) { _dragThumb = true; _dragOffset = e.Y - tr.Y; Capture = true; }
-            else { _scroll += (e.Y < tr.Y ? -1 : 1) * Math.Max(RowH, Height * 9 / 10); UserScrolled(); }
+            if (tr.Contains(e.Location)) { _smooth?.Stop(); _dragThumb = true; _dragOffset = e.Y - tr.Y; Capture = true; }
+            else Smooth.By((e.Y < tr.Y ? -1 : 1) * Math.Max(RowH, Height * 9 / 10));
             Invalidate();
             return;
         }

@@ -60,7 +60,19 @@ internal sealed class Model
     {
         Available = SR2ModManager.Core.Catalog.AvailableOnly(Mods, Found, Cfg);
         Updates = SR2ModManager.Core.Catalog.FindUpdates(Mods, Found, Stored, Log);
+        // новые версии на Nexus Mods и GitHub — если на диске (каталог, старые копии) ничего новее нет
+        if (OnlineUpdate != null)
+            foreach (var m in Mods)
+            {
+                if (Updates.TryGetValue(m.Id, out var have) && have.CanInstall) continue;
+                UpdateInfo? u = null;
+                try { u = OnlineUpdate(m); } catch { }
+                if (u != null) Updates[m.Id] = u;
+            }
     }
+
+    /// Новая версия мода в интернете (окно «Моды из интернета» подставляет сюда свой поиск).
+    public Func<ModEntry, UpdateInfo?>? OnlineUpdate;
     public string NameOf(string id) => Find(id)?.DisplayName ?? id;
     public List<ModEntry> UsersOf(ModEntry m) => Mods.Where(x => x.DependsOn.Contains(m.Id, StringComparer.OrdinalIgnoreCase)).ToList();
     public ModLogStats? LogFor(ModEntry m) => Log?.For(m.Id);

@@ -112,6 +112,17 @@ internal static class Theme
         return Color.FromArgb((int)(a.A + (b.A - a.A) * t), (int)(a.R + (b.R - a.R) * t), (int)(a.G + (b.G - a.G) * t), (int)(a.B + (b.B - a.B) * t));
     }
     public static Color Alpha(Color c, int a) => Color.FromArgb(Math.Clamp(a, 0, 255), c.R, c.G, c.B);
+    /// Как Mix, но прозрачный край не «сереет»: от прозрачного к цвету меняется только непрозрачность (для плавного наведения).
+    public static Color Blend(Color a, Color b, float t)
+    {
+        t = Math.Clamp(t, 0f, 1f);
+        if (t <= 0f) return a;
+        if (t >= 1f) return b;
+        if (a.A == 0 && b.A == 0) return a;
+        if (a.A == 0) return Color.FromArgb((int)(b.A * t), b.R, b.G, b.B);
+        if (b.A == 0) return Color.FromArgb((int)(a.A * (1f - t)), a.R, a.G, a.B);
+        return Mix(a, b, t);
+    }
 
     // ───── шрифты (в пунктах — сами масштабируются под DPI) ─────
     public static readonly Font Body = new("Segoe UI", 9.75f);

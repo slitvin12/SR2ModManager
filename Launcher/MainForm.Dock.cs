@@ -305,8 +305,16 @@ internal sealed partial class MainForm
                 break;
             case DockTab.Logs:
                 tools.Add(new DockPanel.Tool { Key = "lerr", Text = "Только ошибки", Glyph = Theme.GWarning, IsToggle = true, On = _ui.LogErrorsOnly, Tip = "Только ошибки и предупреждения", Act = () => { _ui.LogErrorsOnly = !_ui.LogErrorsOnly; SaveUi(); SyncDockTools(); RefreshDockPage(DockTab.Logs, true); } });
-                tools.Add(new DockPanel.Tool { Key = "lsel", Text = "Только выбранный мод", Glyph = Theme.GPin, IsToggle = true, On = _ui.LogSelectedOnly, Tip = "Только строки выбранного мода", Act = () => { _ui.LogSelectedOnly = !_ui.LogSelectedOnly; SaveUi(); SyncDockTools(); RefreshDockPage(DockTab.Logs, true); } });
-                tools.Add(new DockPanel.Tool { Key = "lopen", Text = "Открыть файл", Glyph = Theme.GOpen, Tip = _store.MelonLogPath, Act = OpenLogs });
+            {
+                var lm = _ui.LogSelectedOnly ? _list.Selected : null;
+                string mt = lm == null ? "Мод: все" : "Мод: " + (lm.DisplayName.Length > 16 ? lm.DisplayName.Substring(0, 15) + "…" : lm.DisplayName);
+                tools.Add(new DockPanel.Tool { Key = "lmod", Text = mt, Glyph = Theme.GPin, IsToggle = true, On = _ui.LogSelectedOnly,
+                    Tip = "Строки одного мода: список модов из журнала с числом ошибок (или выберите мод в списке)", Act = LogModMenu });
+                string rt = ViewingOldLog ? "Запуск: " + File.GetLastWriteTime(ActiveLogPath).ToString("dd.MM HH:mm") : "Запуск: последний";
+                tools.Add(new DockPanel.Tool { Key = "lrun", Text = rt, Glyph = Theme.GHistory, IsToggle = true, On = ViewingOldLog,
+                    Tip = "Журнал последнего или одного из прошлых запусков (MelonLoader\\Logs); открыть файл или папку", Act = LogRunMenu });
+                tools.Add(new DockPanel.Tool { Key = "lcopy", Text = "Копировать", Glyph = Theme.GCopy, Tip = "Скопировать видимые строки (с учётом фильтров) — например, чтобы отправить автору мода", Act = CopyLogRows });
+            }
                 (note, noteTip) = LogNote();
                 break;
             case DockTab.Changes:
@@ -389,7 +397,7 @@ internal sealed partial class MainForm
     {
         if (_dock.Collapsed) return;
         if (_dock.Active == DockTab.Hooks) RefreshDockPage(DockTab.Hooks, _ui.HooksSelectedOnly);
-        else if (_dock.Active == DockTab.Logs) RefreshDockPage(DockTab.Logs, _ui.LogSelectedOnly);
+        else if (_dock.Active == DockTab.Logs) { RefreshDockPage(DockTab.Logs, _ui.LogSelectedOnly); if (_ui.LogSelectedOnly) SyncDockTools(); }
         else if (_dock.Active == DockTab.Problems) RefreshDockPage(DockTab.Problems);
         else if (_dock.Active == DockTab.Changes) RefreshDockPage(DockTab.Changes);
     }
@@ -817,32 +825,70 @@ internal sealed partial class MainForm
     // ── «Журнал игры»
 
     /// Перечитать хвост журнала, если файл изменился (размер или время). true — изменился.
+    // дочитывание журнала: пока игра пишет, читаются только новые строки, а не 768 КБ хвоста каждые 3 секунды
+    private string _logReadPath = "";
+    private long _logReadEnd = -1;
+    private byte[] _logHead = Array.Empty<byte>();
+    private const int LogMaxLines = 3000;
+
     private bool LoadLogTail(bool force = false)
     {
-        string path = _store.MelonLogPath;
+        string path = ActiveLogPath;
         long len = -1; DateTime stamp = default;
         try { var fi = new FileInfo(path); if (fi.Exists) { len = fi.Length; stamp = fi.LastWriteTimeUtc; } } catch { }
         if (!force && (len, stamp) == _logTailKey) return false;
         _logTailKey = (len, stamp);
-        var raw = len < 0 ? new List<string>() : MelonLogTail.ReadTail(path);
-        _logCut = raw.Count >= 3000 || len > 768 * 1024;
-        _logLines = MelonLogTail.ParseAll(raw);
+        List<string>? more = null;
+        if (!force && len >= 0 && path == _logReadPath && _logReadEnd >= 0)
+        {
+            long pos = _logReadEnd;
+            more = MelonLogTail.ReadAppended(path, ref pos, _logHead);
+            if (more != null)
+            {
+                if (more.Count == 0) { _logReadEnd = pos; return false; } // дописывается одна строка — показывать нечего
+                LogLine? head = null;
+                for (int i = _logLines.Count - 1; i >= 0 && head == null; i--) if (!_logLines[i].Continuation) head = _logLines[i];
+                var lines = new List<LogLine>(_logLines.Count + more.Count);
+                lines.AddRange(_logLines);
+                lines.AddRange(MelonLogTail.ParseAll(more, head));
+                if (lines.Count > LogMaxLines) { lines.RemoveRange(0, lines.Count - LogMaxLines); _logCut = true; }
+                _logLines = lines;   // новый список: строки вкладки могли запомнить старый
+                _logReadEnd = pos;
+            }
+        }
+        if (more == null)
+        {
+            var raw = len < 0 ? new List<string>() : MelonLogTail.ReadTail(path, out _logReadEnd, out _logHead, LogMaxLines);
+            _logReadPath = len < 0 ? "" : path;
+            _logCut = raw.Count >= LogMaxLines || len > 768 * 1024;
+            _logLines = MelonLogTail.ParseAll(raw);
+        }
         _logErrors = _logLines.Count(l => !l.Continuation && l.Level == LogLevel.Error);
         _logWarnings = _logLines.Count(l => !l.Continuation && l.Level == LogLevel.Warning);
         _logsSig = "";
         return true;
     }
 
+    /// Журнал изменился: обновить только его счётчик и вкладку (проблемы и хуки от журнала не зависят).
+    private void RefreshLogsOnly()
+    {
+        SetBadge(DockTab.Logs, _logErrors, Tone.Error);
+        string bs = string.Join("|", _dock.Tabs.Select(t => t.Badge + "#" + (int)t.Tone));
+        if (bs != _dockBadgeSig) { _dockBadgeSig = bs; _dock.Invalidate(); }
+        RefreshDockPage(DockTab.Logs);
+    }
+
     private (string Note, string Tip) LogNote()
     {
-        if (_logTailKey.Len < 0) return ("Latest.log не найден", _store.MelonLogPath);
+        string file = Path.GetFileName(ActiveLogPath);
+        if (_logTailKey.Len < 0) return (file + " не найден", ActiveLogPath);
         var t = _logTailKey.Stamp.ToLocalTime();
         string when = (DateTime.Now - t).TotalHours < 20 ? t.ToString("HH:mm") : t.ToString("dd.MM HH:mm");
         int n = _logLines.Count(l => !l.Continuation);
-        string note = "Latest.log · " + when + " · " + (_logCut ? "последние " : "") + Theme.Count(n, "строка", "строки", "строк")
+        string note = (ViewingOldLog ? "прошлый запуск · " : "") + file + " · " + when + " · " + (_logCut ? "последние " : "") + Theme.Count(n, "строка", "строки", "строк")
             + (_logErrors > 0 ? " · " + Theme.Count(_logErrors, "ошибка", "ошибки", "ошибок") : "")
             + (_logWarnings > 0 ? " · " + Theme.Count(_logWarnings, "предупреждение", "предупреждения", "предупреждений") : "");
-        return (note, _store.MelonLogPath + "\nизменён " + t.ToString("dd.MM.yyyy HH:mm:ss"));
+        return (note, ActiveLogPath + "\nизменён " + t.ToString("dd.MM.yyyy HH:mm:ss"));
     }
 
     private List<RowsView.Row> BuildLogRows()

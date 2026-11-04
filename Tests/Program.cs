@@ -201,6 +201,15 @@ try
     Check(li.For("SlimeLive")?.Errors == 1, "лог: ошибка загрузки привязана к SlimeLive по имени файла");
     Check(li.Other.Warnings == 1 && li.Other.Errors == 0 && li.TotalErrors == 3, "лог: Il2CppInterop — в «прочих»");
 
+    // 10b. имя файла при установке: без « (1)» от браузера, без версии в имени, без «кракозябр» из архива
+    var sle = new ModEntry { AssemblyName = "SlimeLive" };
+    Check(ModStore.CleanInstallName("SlimeLive (1).dll", sle) == "SlimeLive.dll", "имя: « (1)» браузера убрано");
+    Check(ModStore.CleanInstallName("SlimeLive-0.7.2.dll", sle) == "SlimeLive.dll" && ModStore.CleanInstallName("SlimeLive_v1.2 (3).dll", sle) == "SlimeLive.dll", "имя: версия в имени файла → имя сборки");
+    Check(ModStore.CleanInstallName("\uFFFD\uFFFD.dll", sle) == "SlimeLive.dll", "имя: «кракозябры» из архива → имя сборки");
+    Check(ModStore.CleanInstallName("Slime Live-199-0-8-5-1730000000.dll", sle) == "SlimeLive.dll" && ModStore.CleanInstallName("Cool Mod-12-1-0-1730000000.dll", new ModEntry()) == "Cool Mod.dll", "имя: файл с Nexus «Мод-199-0-8-5-время» → имя сборки");
+    Check(ModStore.CleanInstallName("SlimeLiveExtra.dll", sle) == "SlimeLiveExtra.dll" && ModStore.CleanInstallName("Other (2).dll", new ModEntry()) == "Other.dll", "имя: другие имена не трогаются");
+    Check(ModStore.IsDirtyName("Mod (2).dll") && !ModStore.IsDirtyName("Mod 2.dll"), "имя: копия браузера распознаётся");
+
     // 11. установка: .NET-библиотека без MelonInfo → UserLibs
     string selfDll = typeof(ModEntry).Assembly.Location;
     var ir = store.Install(new[] { selfDll });

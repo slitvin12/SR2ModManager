@@ -591,7 +591,11 @@ static class ExtraTests
         {
             foreach (var f in Directory.GetFiles(realMods, "*.dll")) { File.Copy(f, Path.Combine(mods, Path.GetFileName(f))); copied++; }
             string dis = Path.Combine(realMods, "Disabled");
-            if (Directory.Exists(dis)) foreach (var f in Directory.GetFiles(dis, "*.dll")) { File.Copy(f, Path.Combine(mods, "Disabled", Path.GetFileName(f))); copied++; }
+            if (Directory.Exists(dis)) foreach (var f in Directory.GetFiles(dis, "*.dll"))
+                {   // дубликат (тот же файл и в Mods\, и в Disabled\) у пользователя бывает — набору для теста он не нужен
+                    if (File.Exists(Path.Combine(mods, Path.GetFileName(f)))) continue;
+                    File.Copy(f, Path.Combine(mods, "Disabled", Path.GetFileName(f))); copied++;
+                }
         }
         if (copied < 2)
         {   // без реальных модов — копии тестовой сборки под разными именами

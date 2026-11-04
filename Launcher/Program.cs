@@ -6,6 +6,9 @@
 //   --launch                  сразу запустить игру (после --profile / pending)
 //   --after-exit <pid>        дождаться выхода игры (кнопка «Перезапустить» в игре), применить pending и запустить
 //   --install <файлы…>        установить .dll/.zip и открыть окно (так же работают файлы, брошенные на exe)
+//   --nxm <ссылка>            ссылка nxm:// с сайта Nexus Mods («Mod Manager Download»): скачать и установить мод
+//   --updated <версия>        (сам себе) менеджер только что обновился с этой версии
+// Окно менеджера одно на папку игры: второй запуск передаёт файлы/ссылки первому и показывает его окно.
 //   --render <png>            (для проверки) нарисовать окно в PNG без побочных эффектов:
 //                             [--assume-running|--assume-closed] [--width N --height N] [--select id] [--search text] [--toast text] [--drop]
 //                             [--filter 0-6: все, установленные, требуют обновления, отключенные, проблемы, включённые, каталог]
@@ -14,6 +17,8 @@
 //                             [--design compact|fluent|slime] [--dock problems|hooks|logs|changes|details] [--dock-collapsed]
 //                             [--sort колонка[:asc|:desc]: name, version, author, compat, hooks, update, size] [--picker]
 //                             [--switch-design compact|fluent|slime: после показа сменить стиль на лету]
+//                             [--online: окно «Моды из интернета» — --search, --select id|название, --wait сек]
+//                             [--web: в «Деталях» — данные Nexus/GitHub из кэша]
 //   --bench <json>            (для проверки) замеры: запуск, прокрутка, колесо, переключение мода — окно за экраном,
 //                             на диске ничего не меняется: [--synthetic N: ещё N копий модов в памяти] [--frames N]
 using System;
@@ -31,7 +36,11 @@ namespace SR2ModManager.Launcher;
 internal static class Program
 {
     private static bool _headless;
-    private static readonly string[] Flags = { "--game", "--profile", "--after-exit", "--render", "--width", "--height", "--select", "--filter", "--search", "--toast", "--catalog", "--bench", "--synthetic", "--frames", "--design", "--dock", "--sort", "--switch-design", "--toggle" };
+    /// Менеджер только что обновился (аргумент --updated): с какой версии.
+    public static string? UpdatedFrom;
+    /// Ссылка nxm:// из командной строки — её разберёт окно после показа.
+    public static string? StartupNxm;
+    private static readonly string[] Flags = { "--nxm", "--updated", "--game", "--profile", "--after-exit", "--render", "--width", "--height", "--select", "--filter", "--search", "--toast", "--catalog", "--bench", "--synthetic", "--frames", "--design", "--dock", "--sort", "--switch-design", "--toggle" };
 
     [STAThread]
     private static int Main(string[] args)
@@ -111,16 +120,112 @@ internal static class Program
                 if (File.Exists(a)) install.Add(Path.GetFullPath(a));
         }
 
+        string? nxm = Arg(args, "--nxm") ?? args.FirstOrDefault(a => a.StartsWith("nxm://", StringComparison.OrdinalIgnoreCase));
+        UpdatedFrom = Arg(args, "--updated");
+
+        // одно окно на папку игры: если менеджер уже открыт (или ждёт в трее, пока идёт игра) — отдать ему команды
+        string name = InstanceName(store.GameDir);
+        Mutex? single = null;
+        bool owned = false;
+        try
+        {
+            single = new Mutex(true, name, out owned);
+            if (!owned && UpdatedFrom != null)
+            {
+                // перезапуск после обновления: старая копия вот-вот закроется
+                try { owned = single.WaitOne(20_000); } catch (AbandonedMutexException) { owned = true; }
+            }
+            if (!owned && UpdatedFrom == null)
+            {
+                ForwardToRunning(store, name, nxm, install);
+                return 0;
+            }
+        }
+        catch { /* без защиты от второго окна — не страшно */ }
+
+        CleanupOldExe();
+        EventWaitHandle? show = null;
+        try { show = new EventWaitHandle(false, EventResetMode.AutoReset, name + "-show"); MainForm.ShowSignal = show; } catch { }
+        StartupNxm = nxm;
+
         string? updated = null;
         if (store.TryApplyStagedPluginUpdate(out var msg)) updated = msg;
 
-        Application.Run(new MainForm(store, install.ToArray(), updated));
+        try { Application.Run(new MainForm(store, install.ToArray(), updated)); }
+        finally
+        {
+            MainForm.ShowSignal = null;
+            show?.Dispose();
+            if (owned) try { single?.ReleaseMutex(); } catch { }
+            single?.Dispose();
+        }
         return 0;
+    }
+
+    private static string InstanceName(string gameDir)
+    {
+        string key = Path.GetFullPath(gameDir).TrimEnd('\\', '/').ToLowerInvariant();
+        uint h = 2166136261;
+        foreach (char c in key) { h ^= c; h *= 16777619; }
+        return @"Local\SR2ModManager-" + h.ToString("x8");
+    }
+
+    /// Второй запуск: записать команды в «входящие» и разбудить первое окно.
+    private static void ForwardToRunning(ModStore store, string name, string? nxm, List<string> install)
+    {
+        var lines = new List<string>();
+        if (nxm != null) lines.Add("nxm\t" + nxm);
+        lines.AddRange(install.Select(f => "install\t" + f));
+        if (lines.Count > 0)
+            for (int i = 0; i < 10; i++)
+                try
+                {
+                    Directory.CreateDirectory(store.ConfigDir);
+                    File.AppendAllLines(MainForm.InboxPath(store), lines);
+                    break;
+                }
+                catch (IOException) { Thread.Sleep(100); }
+                catch { break; }
+        for (int i = 0; i < 30; i++)
+        {
+            try
+            {
+                using var ev = EventWaitHandle.OpenExisting(name + "-show");
+                ev.Set();
+                try { AllowSetForegroundWindow(-1); } catch { } // первое окно сможет выйти на передний план
+                return;
+            }
+            catch (WaitHandleCannotBeOpenedException) { Thread.Sleep(200); } // первое окно ещё запускается
+            catch { return; }
+        }
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool AllowSetForegroundWindow(int processId);
+
+    /// После обновления: старый exe, переименованный в .old, удалить (он мог ещё закрываться).
+    private static void CleanupOldExe()
+    {
+        string? exe = Environment.ProcessPath;
+        if (exe == null) return;
+        string old = exe + ".old";
+        if (!File.Exists(old)) return;
+        try { File.Delete(old); return; } catch { }
+        var t = new Thread(() =>
+        {
+            for (int i = 0; i < 30; i++)
+            {
+                Thread.Sleep(1000);
+                try { File.Delete(old); return; } catch { }
+            }
+        }) { IsBackground = true };
+        t.Start();
     }
 
     /// Отрисовка окна в PNG (для проверки внешнего вида). Ничего не меняет на диске.
     private static int Render(ModStore store, string png, string[] args)
     {
+        if (args.Contains("--online")) return RenderOnline(store, png, args);
         try
         {
             var opt = new RenderOptions
@@ -140,6 +245,7 @@ internal static class Program
                 Toggle = Arg(args, "--toggle"),
             };
             if (int.TryParse(Arg(args, "--filter"), out int f)) opt.Filter = f;
+            if (args.Contains("--web")) OnlineHub.Instance = new OnlineHub(store); // каталог Nexus/GitHub из кэша — для «Деталей»
             using var form = new MainForm(store, null, null, opt);
             float s = form.DeviceDpi / 96f;
             int w = int.TryParse(Arg(args, "--width"), out int ww) ? ww : (int)(1140 * s);
@@ -160,6 +266,70 @@ internal static class Program
             try { File.WriteAllText(png + ".error.txt", e.ToString()); } catch { }
             return 1;
         }
+    }
+
+    /// Снимок окна «Моды из интернета» (--render <png> --online [--search текст] [--select id|название] [--wait сек]).
+    /// Списки и картинки — из кэша или сети; моды не ставятся.
+    private static int RenderOnline(ModStore store, string png, string[] args)
+    {
+        Anim.Enabled = false; // снимок — сразу конечные кадры анимаций
+        try
+        {
+            var mods = store.Scan();
+            var hub = OnlineHub.Instance = new OnlineHub(store);
+            using var form = new OnlineForm(hub, new RenderHost(mods));
+            float s = form.DeviceDpi / 96f;
+            form.StartPosition = FormStartPosition.Manual;
+            form.ShowInTaskbar = false;
+            form.Location = new Point(-20000, -20000);
+            form.Size = new Size(int.TryParse(Arg(args, "--width"), out int ww) ? ww : (int)(1100 * s), int.TryParse(Arg(args, "--height"), out int hh) ? hh : (int)(760 * s));
+            form.Show();
+            var t = hub.Refresh(false);
+            var limit = DateTime.Now.AddSeconds(40);
+            while (!t.IsCompleted && DateTime.Now < limit) { Application.DoEvents(); Thread.Sleep(20); }
+            var rv = hub.RefreshInstalledVersions(mods);
+            while (!rv.IsCompleted && DateTime.Now < limit) { Application.DoEvents(); Thread.Sleep(20); }
+            string? search = Arg(args, "--search"), sel = Arg(args, "--select");
+            if (search != null) form.Find(search);
+            if (sel != null)
+            {
+                var m = hub.All.FirstOrDefault(x => x.Key.Equals(sel, StringComparison.OrdinalIgnoreCase) || x.NexusId.ToString() == sel
+                    || x.Name.Equals(sel, StringComparison.OrdinalIgnoreCase) || x.Repo.Equals(sel, StringComparison.OrdinalIgnoreCase));
+                if (m != null) form.ShowMod(m);
+            }
+            var until = DateTime.Now.AddSeconds(double.TryParse(Arg(args, "--wait"), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var w) ? w : 6);
+            // окно за экраном не получает WM_PAINT: картинки начинают грузиться при отрисовке — рисуем черновики
+            using (var scratch = new Bitmap(form.Width, form.Height))
+                while (DateTime.Now < until)
+                {
+                    form.DrawToBitmap(scratch, new Rectangle(0, 0, form.Width, form.Height));
+                    for (int i = 0; i < 25; i++) { Application.DoEvents(); Thread.Sleep(25); }
+                }
+            using var bmp = new Bitmap(form.Width, form.Height);
+            form.DrawToBitmap(bmp, new Rectangle(0, 0, form.Width, form.Height));
+            Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(png)) ?? ".");
+            bmp.Save(png, System.Drawing.Imaging.ImageFormat.Png);
+            form.Hide();
+            return 0;
+        }
+        catch (Exception e)
+        {
+            try { File.WriteAllText(png + ".error.txt", e.ToString()); } catch { }
+            return 1;
+        }
+    }
+
+    private sealed class RenderHost : IOnlineHost
+    {
+        private readonly List<ModEntry> _mods;
+        public RenderHost(List<ModEntry> mods) { _mods = mods; }
+        public IReadOnlyList<ModEntry> InstalledMods => _mods;
+        public System.Threading.Tasks.Task<string?> InstallOnline(OnlineMod m, OnlineFile f, IProgress<(long Done, long Total)> progress, CancellationToken ct)
+            => System.Threading.Tasks.Task.FromResult<string?>("снимок окна — без установки");
+        public void ShowInstalled(string id) { }
+        public void OpenLink(string url) { }
+        public List<string> GitHubRepos => new();
+        public void SaveGitHubRepos(List<string> repos) { }
     }
 
     /// «Перезапустить игру» из плагина: ждём закрытия, применяем pending, запускаем снова.
