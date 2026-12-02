@@ -6,6 +6,8 @@ using System.Linq;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using System.Runtime.InteropServices;
 using System.Windows.Forms;
 using SR2ModManager.Core;
 
@@ -310,6 +312,38 @@ internal static class Theme
         TextRenderer.DrawText(g, glyph, f ?? Icons, r, c, TextFormatFlags.SingleLine | TextFormatFlags.NoPadding | TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
     }
 
+    // ───── кэш кистей и перьев (per-thread, без аллокаций и Dispose на каждом примитиве) ─────
+    [ThreadStatic] private static Dictionary<int, SolidBrush>? _brushes;
+    [ThreadStatic] private static Dictionary<(int Argb, int WidthBits, bool Round), Pen>? _pens;
+
+    public static SolidBrush Brush(Color c)
+    {
+        var map = _brushes ??= new Dictionary<int, SolidBrush>(64);
+        int argb = c.ToArgb();
+        if (map.TryGetValue(argb, out var b)) return b;
+        if (map.Count >= 256)
+        {
+            foreach (var old in map.Values) old.Dispose();
+            map.Clear();
+        }
+        return map[argb] = new SolidBrush(c);
+    }
+
+    public static Pen Pen(Color c, float w = 1f, bool round = false)
+    {
+        var map = _pens ??= new Dictionary<(int, int, bool), Pen>(64);
+        var key = (c.ToArgb(), BitConverter.SingleToInt32Bits(w), round);
+        if (map.TryGetValue(key, out var p)) return p;
+        if (map.Count >= 128)
+        {
+            foreach (var old in map.Values) old.Dispose();
+            map.Clear();
+        }
+        p = new Pen(c, w);
+        if (round) { p.StartCap = LineCap.Round; p.EndCap = LineCap.Round; p.LineJoin = LineJoin.Round; }
+        return map[key] = p;
+    }
+
     // ───── фигуры ─────
     public static GraphicsPath RoundRect(RectangleF r, float rad)
     {
@@ -327,8 +361,9 @@ internal static class Theme
     public static void FillRound(Graphics g, RectangleF r, float rad, Color c)
     {
         if (r.Width <= 0 || r.Height <= 0 || c.A == 0) return;
+        var b = Brush(c);
+        if (rad <= 0.5f) { g.FillRectangle(b, r); return; }
         using var p = RoundRect(r, rad);
-        using var b = new SolidBrush(c);
         g.FillPath(b, p);
     }
 
@@ -336,8 +371,10 @@ internal static class Theme
     {
         if (r.Width <= 0 || r.Height <= 0 || c.A == 0) return;
         float h = w / 2f;
-        using var p = RoundRect(new RectangleF(r.X + h, r.Y + h, r.Width - w, r.Height - w), Math.Max(0f, rad - h));
-        using var pen = new Pen(c, w);
+        var rr = new RectangleF(r.X + h, r.Y + h, r.Width - w, r.Height - w);
+        var pen = Pen(c, w);
+        if (rad - h <= 0.5f) { g.DrawRectangle(pen, rr.X, rr.Y, rr.Width, rr.Height); return; }
+        using var p = RoundRect(rr, Math.Max(0f, rad - h));
         g.DrawPath(pen, p);
     }
 
@@ -391,8 +428,7 @@ internal static class Theme
 
     public static void Dot(Graphics g, float cx, float cy, float rad, Color c)
     {
-        using var b = new SolidBrush(c);
-        g.FillEllipse(b, cx - rad, cy - rad, rad * 2f, rad * 2f);
+        g.FillEllipse(Brush(c), cx - rad, cy - rad, rad * 2f, rad * 2f);
     }
 
     /// Фирменный розовый слайм (рисуется векторно, без ресурсов).
@@ -466,8 +502,8 @@ internal static class Theme
         PointF Pt(float x, float y) => new(ox + U(x), oy + U(y));
         var old = g.SmoothingMode;
         g.SmoothingMode = SmoothingMode.AntiAlias;
-        using var pen = new Pen(c, stroke) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round };
-        using var br = new SolidBrush(c);
+        var pen = Pen(c, stroke, round: true);
+        var br = Brush(c);
         void Circle(float cx, float cy, float rad) => g.DrawEllipse(pen, ox + U(cx - rad), oy + U(cy - rad), U(rad * 2), U(rad * 2));
         void Lines(params float[] xy)
         {
@@ -538,8 +574,13 @@ internal static class Theme
         g.SmoothingMode = old;
     }
 
+    [ThreadStatic] private static Dictionary<string, List<(string Text, int Kind)>>? _richCache;
+
     private static List<(string Text, int Kind)> RichRuns(string s)
     {
+        var cache = _richCache ??= new Dictionary<string, List<(string, int)>>(64);
+        if (cache.TryGetValue(s, out var hit)) return hit;
+        if (cache.Count >= 256) cache.Clear();
         // Kind: 0 — обычный, 1 — **жирный**, 2 — `код`
         var runs = new List<(string, int)>();
         var cur = new System.Text.StringBuilder();
@@ -552,7 +593,7 @@ internal static class Theme
             cur.Append(s[i]);
         }
         Flush();
-        return runs;
+        return cache[s] = runs;
     }
 
     /// Ширина куска текста с пробелами по краям (MeasureText хвостовые пробелы не считает).
@@ -628,3 +669,126 @@ internal static class Theme
 
 /// Векторные значки (Theme.Icon).
 internal enum VIcon { None, CircleCheck, CircleX, CircleDown, CircleInfo, Warning, Branch, Play, ChevronDown, Undo, Plus, Terminal, Doc, Grid, Download, Archive, Gear, Search, Check, ChevronUp }
+
+/// Нативный 32-bpp DIB-буфер для кэша карточек, шапок и панелей: GDI/TextRenderer рисует в HBITMAP без аллокаций,
+/// а Bitmap-обёртка Format32bppPArgb выводится через g.DrawImage (SourceCopy) за ~0.3 мс.
+internal sealed class DibSurface : IDisposable
+{
+    [StructLayout(LayoutKind.Sequential)]
+    public struct BITMAPINFOHEADER
+    {
+        public int biSize, biWidth, biHeight; public short biPlanes, biBitCount;
+        public int biCompression, biSizeImage, biXPelsPerMeter, biYPelsPerMeter, biClrUsed, biClrImportant;
+    }
+
+    [DllImport("gdi32.dll")] public static extern IntPtr CreateCompatibleDC(IntPtr hdc);
+    [DllImport("gdi32.dll")] public static extern IntPtr CreateDIBSection(IntPtr hdc, ref BITMAPINFOHEADER bmi, uint usage, out IntPtr bits, IntPtr section, uint offset);
+    [DllImport("gdi32.dll")] public static extern IntPtr SelectObject(IntPtr hdc, IntPtr obj);
+    [DllImport("gdi32.dll")] public static extern bool DeleteObject(IntPtr obj);
+    [DllImport("gdi32.dll")] public static extern bool DeleteDC(IntPtr hdc);
+    [DllImport("gdi32.dll")] public static extern bool GdiFlush();
+
+    [ThreadStatic] private static IntPtr _sharedDc;
+    public static IntPtr SharedDc => _sharedDc != IntPtr.Zero ? _sharedDc : (_sharedDc = CreateCompatibleDC(IntPtr.Zero));
+
+    public IntPtr HBitmap { get; private set; }
+    public IntPtr Bits { get; private set; }
+    public Bitmap Bmp { get; private set; }
+    public readonly int Width, Height;
+
+    private DibSurface(IntPtr hBitmap, IntPtr bits, Bitmap bmp, int w, int h)
+    {
+        HBitmap = hBitmap; Bits = bits; Bmp = bmp; Width = w; Height = h;
+    }
+
+    public static DibSurface? Render(int width, int height, Color clear, Action<Graphics> draw, IntPtr scratchDc = default)
+    {
+        int w = Math.Max(1, width), h = Math.Max(1, height);
+        var bmi = new BITMAPINFOHEADER { biSize = Marshal.SizeOf<BITMAPINFOHEADER>(), biWidth = w, biHeight = -h, biPlanes = 1, biBitCount = 32 };
+        bool ownDc = scratchDc == IntPtr.Zero;
+        IntPtr dc = ownDc ? CreateCompatibleDC(IntPtr.Zero) : scratchDc;
+        if (dc == IntPtr.Zero) return null;
+        IntPtr dib = IntPtr.Zero;
+        Bitmap? bmp = null;
+        try
+        {
+            dib = CreateDIBSection(dc, ref bmi, 0, out var bits, IntPtr.Zero, 0);
+            if (dib == IntPtr.Zero || bits == IntPtr.Zero) return null;
+            bmp = new Bitmap(w, h, w * 4, PixelFormat.Format32bppPArgb, bits);
+            var res = new DibSurface(dib, bits, bmp, w, h);
+            dib = IntPtr.Zero; bmp = null;
+            res.Redraw(clear, draw, dc);
+            return res;
+        }
+        finally
+        {
+            bmp?.Dispose();
+            if (dib != IntPtr.Zero) DeleteObject(dib);
+            if (ownDc && dc != IntPtr.Zero) DeleteDC(dc);
+        }
+    }
+
+    public static DibSurface? Reuse(ref DibSurface? slot, int width, int height, Color clear, Action<Graphics> draw, IntPtr scratchDc = default)
+    {
+        int w = Math.Max(1, width), h = Math.Max(1, height);
+        if (slot != null && slot.Width == w && slot.Height == h)
+        {
+            slot.Redraw(clear, draw, scratchDc);
+            return slot;
+        }
+        slot?.Dispose();
+        slot = Render(w, h, clear, draw, scratchDc);
+        return slot;
+    }
+
+    public void Redraw(Color clear, Action<Graphics> draw, IntPtr scratchDc = default)
+    {
+        if (HBitmap == IntPtr.Zero || Bits == IntPtr.Zero) return;
+        bool ownDc = scratchDc == IntPtr.Zero;
+        IntPtr dc = ownDc ? CreateCompatibleDC(IntPtr.Zero) : scratchDc;
+        if (dc == IntPtr.Zero) return;
+        IntPtr old = IntPtr.Zero;
+        try
+        {
+            old = SelectObject(dc, HBitmap);
+            using (var g = Graphics.FromHdc(dc))
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.PixelOffsetMode = PixelOffsetMode.Half;
+                g.Clear(clear);
+                draw(g);
+            }
+            GdiFlush();
+            unsafe
+            {
+                uint* p = (uint*)Bits;
+                int n = Width * Height;
+                for (int i = 0; i < n; i++) p[i] |= 0xFF000000u;
+            }
+        }
+        finally
+        {
+            if (old != IntPtr.Zero) SelectObject(dc, old);
+            if (ownDc) DeleteDC(dc);
+        }
+    }
+
+    public void DrawTo(Graphics g, int x, int y) => DrawTo(g, new Rectangle(x, y, Width, Height), 0, 0);
+
+    public void DrawTo(Graphics g, Rectangle dst, int sx, int sy)
+    {
+        if (dst.Width <= 0 || dst.Height <= 0) return;
+        var im = g.InterpolationMode; var pm = g.PixelOffsetMode; var cm = g.CompositingMode;
+        g.InterpolationMode = InterpolationMode.NearestNeighbor;
+        g.PixelOffsetMode = PixelOffsetMode.Half;
+        g.CompositingMode = CompositingMode.SourceCopy;
+        g.DrawImage(Bmp, dst, sx, sy, dst.Width, dst.Height, GraphicsUnit.Pixel);
+        g.InterpolationMode = im; g.PixelOffsetMode = pm; g.CompositingMode = cm;
+    }
+
+    public void Dispose()
+    {
+        Bmp?.Dispose();
+        if (HBitmap != IntPtr.Zero) { DeleteObject(HBitmap); HBitmap = IntPtr.Zero; Bits = IntPtr.Zero; }
+    }
+}

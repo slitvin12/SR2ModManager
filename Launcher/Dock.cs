@@ -43,7 +43,38 @@ internal sealed class DockPanel : Canvas
     public event Action<DockTab>? Picked;
     public event Action? CollapseToggled;
 
+    private DibSurface? _barDib;
+    private string _barSig = "";
+    private readonly List<Hit> _barHits = new();
+    private Rectangle _clip;
+
     public DockPanel() { BackColor = Theme.Cream; }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            _barDib?.Dispose(); _barDib = null;
+        }
+        base.Dispose(disposing);
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        _clip = e.ClipRectangle;
+        base.OnPaint(e);
+    }
+
+    protected override void PaintBack(Graphics g, Rectangle clip)
+    {
+        if (Flat && !Collapsed && PageRect.Height > Px(8))
+        {
+            var r = Rectangle.Intersect(clip, new Rectangle(0, 0, Width, BarH));
+            if (r.Width > 0 && r.Height > 0) g.FillRectangle(Theme.Brush(BackColor), r);
+            return;
+        }
+        base.PaintBack(g, clip);
+    }
 
     private static bool Flat => Theme.Spec.Flat;
 
@@ -70,6 +101,8 @@ internal sealed class DockPanel : Canvas
         foreach (var t in Tabs) if (t.Id == id) return t;
         return null;
     }
+
+    public void InvalidateBar() => Invalidate(new Rectangle(0, 0, Width, Math.Min(Height, BarH)));
 
     public void SetActive(DockTab id)
     {
@@ -150,14 +183,70 @@ internal sealed class DockPanel : Canvas
 
     protected override void Draw(Graphics g)
     {
+        bool flat = Flat;
+        int barH = Collapsed ? Height : BarH;
+        if (!flat && !Collapsed && _clip.Bottom > barH)
+        {
+            var lower = Rectangle.Intersect(_clip, new Rectangle(0, barH, Width, Math.Max(0, Height - barH)));
+            if (lower.Width > 0 && lower.Height > 0)
+            {
+                float rad = Px(Theme.Spec.PanelRadius);
+                var panel = new RectangleF(0, 0, Width, Height);
+                var st = g.Save();
+                g.SetClip(lower, CombineMode.Intersect);
+                using (var path = Theme.RoundRect(panel, rad)) g.FillPath(Theme.Brush(Theme.Paper), path);
+                Theme.StrokeRound(g, panel, rad, Theme.Line, Math.Max(1f, S));
+                g.Restore(st);
+            }
+        }
+
+        string sig = BuildBarSig(barH);
+        if (_barDib == null || _barSig != sig)
+        {
+            var savedHits = new List<Hit>();
+            DibSurface.Reuse(ref _barDib, Width, Math.Max(1, barH), BackColor, hg =>
+            {
+                Hits.Clear();
+                DrawBar(hg, barH);
+                savedHits.AddRange(Hits);
+            }, DibSurface.SharedDc);
+            _barHits.Clear();
+            _barHits.AddRange(savedHits);
+            _barSig = sig;
+        }
+        Hits.Clear();
+        Hits.AddRange(_barHits);
+        if (_barDib != null)
+        {
+            var dst = Rectangle.Intersect(new Rectangle(0, 0, _barDib.Width, _barDib.Height), _clip);
+            if (dst.Width > 0 && dst.Height > 0) _barDib.DrawTo(g, dst, dst.X, dst.Y);
+        }
+        else DrawBar(g, barH);
+    }
+
+    private string BuildBarSig(int barH)
+    {
+        var sb = new StringBuilder(256);
+        sb.Append(Width).Append('|').Append(Height).Append('|').Append(barH).Append('|').Append(DeviceDpi).Append('|')
+          .Append(Theme.Generation).Append('|').Append(Flat ? 'F' : '-').Append(Collapsed ? 'C' : '-').Append('|')
+          .Append((int)Active).Append('|').Append(HoverKey).Append('|').Append(PressKey).Append('|')
+          .Append(Note).Append('|').Append(NoteShort).Append('|').Append(NoteTip);
+        foreach (var t in Tabs)
+            sb.Append('|').Append((int)t.Id).Append(':').Append(t.Text).Append(':').Append(t.Badge).Append('#').Append((int)t.Tone).Append(':').Append((int)t.Icon);
+        foreach (var t in Tools)
+            sb.Append('|').Append(t.Key).Append(':').Append(t.Text).Append(t.IsToggle ? (t.On ? '+' : '-') : '.').Append(':').Append(t.Tip);
+        return sb.ToString();
+    }
+
+    private void DrawBar(Graphics g, int h)
+    {
         float rad = Px(Theme.Spec.PanelRadius);
         bool flat = Flat;
-        int h = Collapsed ? Height : BarH;
         if (flat)
         {   // «Компактный»: полоса во всю ширину, снизу — линия; страница закрывает остальное
             int one = Math.Max(1, Px(1));
-            using (var b = new SolidBrush(Theme.HeaderBg)) g.FillRectangle(b, 0, 0, Width, Height);
-            if (!Collapsed) using (var b = new SolidBrush(Theme.Line)) g.FillRectangle(b, 0, h - one, Width, one);
+            g.FillRectangle(Theme.Brush(Theme.HeaderBg), 0, 0, Width, h);
+            if (!Collapsed) g.FillRectangle(Theme.Brush(Theme.Line), 0, h - one, Width, one);
             h -= Collapsed ? 0 : one;
         }
         else
@@ -165,11 +254,11 @@ internal sealed class DockPanel : Canvas
             var panel = new RectangleF(0, 0, Width, Height);
             using (var path = Theme.RoundRect(panel, rad))
             {
-                using (var b = new SolidBrush(Theme.Paper)) g.FillPath(b, path);
+                g.FillPath(Theme.Brush(Theme.Paper), path);
                 var st = g.Save();
                 g.SetClip(path, CombineMode.Intersect);
-                using (var b = new SolidBrush(Theme.HeaderBg)) g.FillRectangle(b, 0, 0, Width, h);
-                if (!Collapsed) using (var p = new Pen(Theme.Line, Math.Max(1f, S))) g.DrawLine(p, 0, h - 1, Width, h - 1);
+                g.FillRectangle(Theme.Brush(Theme.HeaderBg), 0, 0, Width, h);
+                if (!Collapsed) g.DrawLine(Theme.Pen(Theme.Line, Math.Max(1f, S)), 0, h - 1, Width, h - 1);
                 g.Restore(st);
             }
             Theme.StrokeRound(g, panel, rad, Theme.Line, Math.Max(1f, S));
@@ -492,10 +581,11 @@ internal sealed class RowsView : Canvas
         _scroll = v;
         UserScrolled();
         Invalidate();
-        Update();
+    }, () => MaxScroll, () =>
+    {
         var p = PointToClient(MousePosition);
         if (ClientRectangle.Contains(p)) UpdateHover(p);
-    }, () => MaxScroll);
+    });
 
     private Rectangle RowRect(int i) => new(0, Pad + i * RowH - _scroll, Width - (HasBar ? BarW : 0), RowH);
 

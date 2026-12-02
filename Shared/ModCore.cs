@@ -17,6 +17,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
+using System.Threading.Tasks;
 using IOPath = System.IO.Path;
 
 namespace SR2ModManager.Core;
@@ -276,23 +277,37 @@ public sealed class ModStore
 
     // ───────────── сканирование ─────────────
 
-    public List<ModEntry> Scan()
+    public List<ModEntry> Scan() => Scan(null);
+
+    public List<ModEntry> Scan(ManagerConfig cfg)
     {
-        var map = new Dictionary<string, ModEntry>(StringComparer.OrdinalIgnoreCase);
+        var files = new List<(string Path, string Id, bool Enabled)>();
         if (Directory.Exists(DisabledDir))
             foreach (var f in Directory.GetFiles(DisabledDir, "*.dll", SearchOption.TopDirectoryOnly))
-                map[System.IO.Path.GetFileNameWithoutExtension(f)] = Read(f, false);
+                files.Add((f, IOPath.GetFileNameWithoutExtension(f), false));
         if (Directory.Exists(ModsDir))
             foreach (var f in Directory.GetFiles(ModsDir, "*.dll", SearchOption.TopDirectoryOnly))
-            {
-                string id = System.IO.Path.GetFileNameWithoutExtension(f);
-                bool dup = map.ContainsKey(id);
-                var e = Read(f, true);
-                e.DuplicateInDisabled = dup;
-                map[id] = e; // копия в Mods\ — «главная» (её загрузит игра)
-            }
+                files.Add((f, IOPath.GetFileNameWithoutExtension(f), true));
+        var entries = new ModEntry[files.Count];
+        if (files.Count <= 4)
+        {
+            for (int i = 0; i < files.Count; i++) entries[i] = ReadCached(files[i].Path, files[i].Enabled);
+        }
+        else
+        {
+            Parallel.For(0, files.Count, new ParallelOptions { MaxDegreeOfParallelism = Math.Clamp(Environment.ProcessorCount, 2, 8) },
+                i => entries[i] = ReadCached(files[i].Path, files[i].Enabled));
+        }
+        var map = new Dictionary<string, ModEntry>(files.Count, StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < files.Count; i++)
+        {
+            var (path, id, enabled) = files[i];
+            var e = entries[i];
+            if (enabled) e.DuplicateInDisabled = map.ContainsKey(id);
+            map[id] = e; // копия в Mods\ — «главная» (её загрузит игра)
+        }
         var list = map.Values.OrderBy(e => e.DisplayName, StringComparer.OrdinalIgnoreCase).ToList();
-        ResolveDependencies(list, LoadConfig());
+        ResolveDependencies(list, cfg ?? LoadConfig());
         return list;
     }
 
@@ -324,20 +339,22 @@ public sealed class ModStore
     public static List<string> CheckSelection(IReadOnlyList<ModEntry> mods, IDictionary<string, bool> selection, ManagerConfig cfg)
     {
         var warn = new List<string>();
-        var ids = new HashSet<string>(mods.Select(m => m.Id), StringComparer.OrdinalIgnoreCase);
+        var byId = new Dictionary<string, ModEntry>(mods.Count, StringComparer.OrdinalIgnoreCase);
+        foreach (var m in mods) byId.TryAdd(m.Id, m);
         bool On(string id) => selection.TryGetValue(id, out var v) && v;
+        string Disp(string id) => byId.TryGetValue(id, out var dm) ? dm.DisplayName : id;
         foreach (var m in mods)
         {
             if (!On(m.Id)) continue;
             foreach (var d in m.DependsOn)
             {
-                if (!ids.Contains(d)) warn.Add($"{m.DisplayName}: нужен «{d}», но такого мода нет в папке Mods.");
-                else if (!On(d)) warn.Add($"{m.DisplayName}: нужен «{Display(mods, d)}» — он выключен.");
+                if (!byId.TryGetValue(d, out var dm)) warn.Add($"{m.DisplayName}: нужен «{d}», но такого мода нет в папке Mods.");
+                else if (!On(d)) warn.Add($"{m.DisplayName}: нужен «{dm.DisplayName}» — он выключен.");
             }
         }
         foreach (var pair in cfg.Conflicts)
             if (pair.Count >= 2 && pair.All(On))
-                warn.Add("Конфликт: " + string.Join(" + ", pair.Select(p => Display(mods, p))) + " не стоит включать вместе.");
+                warn.Add("Конфликт: " + string.Join(" + ", pair.Select(Disp)) + " не стоит включать вместе.");
         return warn;
     }
 
@@ -1044,11 +1061,50 @@ public sealed class ModStore
     public Dictionary<string, List<BackupInfo>> ListAllBackups(IReadOnlyList<ModEntry> mods)
     {
         var map = new Dictionary<string, List<BackupInfo>>(StringComparer.OrdinalIgnoreCase);
-        foreach (var m in mods ?? Array.Empty<ModEntry>())
+        if (mods == null || mods.Count == 0) return map;
+        var candidates = new List<(string FileName, string FullPath, string Where)>();
+        void Collect(string dir, string pattern, string where)
         {
-            var l = ListBackups(m);
-            if (l.Count > 0) map[m.Id] = l;
+            try
+            {
+                if (!Directory.Exists(dir)) return;
+                foreach (var f in Directory.GetFiles(dir, pattern, SearchOption.TopDirectoryOnly))
+                {
+                    string fn = IOPath.GetFileName(f);
+                    if (where == "_replaced" && !fn.EndsWith(".bak", StringComparison.OrdinalIgnoreCase)) continue;
+                    candidates.Add((fn, f, where));
+                }
+            }
+            catch { }
         }
+        Collect(ModsDir, "*.bak*", "Mods");
+        Collect(DisabledDir, "*.bak*", "Disabled");
+        Collect(ReplacedDir, "*", "_replaced");
+        if (candidates.Count == 0) return map;
+
+        var byFile = new Dictionary<string, ModEntry>(mods.Count, StringComparer.OrdinalIgnoreCase);
+        foreach (var m in mods) if (!string.IsNullOrEmpty(m.FileName)) byFile.TryAdd(m.FileName, m);
+
+        foreach (var (fn, f, where) in candidates)
+        {
+            int dllIdx = fn.IndexOf(".dll.", StringComparison.OrdinalIgnoreCase);
+            if (dllIdx < 0) continue;
+            string modFile = fn.Substring(0, dllIdx + 4);
+            if (!byFile.TryGetValue(modFile, out var m)) continue;
+            try
+            {
+                var fi = new FileInfo(f);
+                var b = new BackupInfo { Path = fi.FullName, FileName = fn, Where = where, Size = fi.Length, Date = fi.LastWriteTime };
+                var sm = StampRx.Match(fn);
+                if (sm.Success && DateTime.TryParseExact(sm.Groups[1].Value, "yyyyMMdd-HHmmss", CultureInfo.InvariantCulture, DateTimeStyles.None, out var d)) b.Date = d;
+                var e = ReadCached(f, false);
+                b.Version = e.Readable ? e.Version : "";
+                if (!map.TryGetValue(m.Id, out var list)) map[m.Id] = list = new List<BackupInfo>();
+                list.Add(b);
+            }
+            catch { }
+        }
+        foreach (var list in map.Values) list.Sort((a, b) => b.Date.CompareTo(a.Date));
         return map;
     }
 
@@ -1120,6 +1176,8 @@ public sealed class ModStore
 
     private static readonly Dictionary<string, (long Len, long Ticks, ModEntry E)> MetaCache = new(StringComparer.OrdinalIgnoreCase);
     private static readonly object MetaGate = new();
+    private static string _metaCacheDir;
+    private static bool _metaDirty;
 
     /// Read с кэшем по (путь, размер, время изменения): старые копии и файлы каталога не перечитываются
     /// при каждом обновлении экрана — поиск и переключение модов не ждут диск.
@@ -1141,8 +1199,125 @@ public sealed class ModStore
         {
             if (MetaCache.Count > 2000) MetaCache.Clear();
             MetaCache[fi.FullName] = (len, ticks, e.Clone());
+            _metaDirty = true;
         }
         return e;
+    }
+
+    private sealed class MetaDiskFile
+    {
+        public int Version { get; set; } = 1;
+        public List<MetaDiskEntry> Entries { get; set; } = new();
+    }
+
+    private sealed class MetaDiskEntry
+    {
+        public string Path { get; set; } = "";
+        public long Len { get; set; }
+        public long Ticks { get; set; }
+        public string Id { get; set; } = "";
+        public string FileName { get; set; } = "";
+        public bool Readable { get; set; }
+        public string AssemblyName { get; set; } = "";
+        public string Name { get; set; } = "";
+        public string Version { get; set; } = "";
+        public string Author { get; set; } = "";
+        public string Description { get; set; } = "";
+        public string Kind { get; set; } = "";
+        public long ModifiedTicks { get; set; }
+        public List<string> References { get; set; } = new();
+        public List<string> MelonDependencies { get; set; } = new();
+        public string Link { get; set; } = "";
+        public List<string> Games { get; set; } = new();
+    }
+
+    public static void LoadMetaCache(string cacheDir)
+    {
+        if (string.IsNullOrEmpty(cacheDir)) return;
+        lock (MetaGate)
+        {
+            if (string.Equals(_metaCacheDir, cacheDir, StringComparison.OrdinalIgnoreCase)) return;
+            _metaCacheDir = cacheDir;
+        }
+        try
+        {
+            string file = IOPath.Combine(cacheDir, "mod-meta-v1.json");
+            if (!File.Exists(file)) return;
+            var df = JsonSerializer.Deserialize<MetaDiskFile>(File.ReadAllText(file));
+            if (df == null || df.Version != 1 || df.Entries == null) return;
+            lock (MetaGate)
+            {
+                foreach (var x in df.Entries)
+                {
+                    if (string.IsNullOrEmpty(x.Path) || MetaCache.ContainsKey(x.Path)) continue;
+                    MetaCache[x.Path] = (x.Len, x.Ticks, new ModEntry
+                    {
+                        Id = x.Id ?? "",
+                        FileName = x.FileName ?? "",
+                        Path = x.Path,
+                        Readable = x.Readable,
+                        AssemblyName = x.AssemblyName ?? "",
+                        Name = x.Name ?? "",
+                        Version = x.Version ?? "",
+                        Author = x.Author ?? "",
+                        Description = x.Description ?? "",
+                        Kind = x.Kind ?? "",
+                        Size = x.Len,
+                        Modified = new DateTime(x.ModifiedTicks, DateTimeKind.Local),
+                        References = x.References ?? new(),
+                        MelonDependencies = x.MelonDependencies ?? new(),
+                        Link = x.Link ?? "",
+                        Games = x.Games ?? new(),
+                    });
+                }
+            }
+        }
+        catch { }
+    }
+
+    public static void SaveMetaCache(string cacheDir)
+    {
+        if (string.IsNullOrEmpty(cacheDir)) return;
+        List<MetaDiskEntry> entries;
+        lock (MetaGate)
+        {
+            if (!_metaDirty) return;
+            _metaDirty = false;
+            entries = new List<MetaDiskEntry>(MetaCache.Count);
+            foreach (var kv in MetaCache)
+            {
+                var e = kv.Value.E;
+                entries.Add(new MetaDiskEntry
+                {
+                    Path = kv.Key,
+                    Len = kv.Value.Len,
+                    Ticks = kv.Value.Ticks,
+                    Id = e.Id,
+                    FileName = e.FileName,
+                    Readable = e.Readable,
+                    AssemblyName = e.AssemblyName,
+                    Name = e.Name,
+                    Version = e.Version,
+                    Author = e.Author,
+                    Description = e.Description,
+                    Kind = e.Kind,
+                    ModifiedTicks = e.Modified.Ticks,
+                    References = e.References,
+                    MelonDependencies = e.MelonDependencies,
+                    Link = e.Link,
+                    Games = e.Games,
+                });
+            }
+        }
+        try
+        {
+            Directory.CreateDirectory(cacheDir);
+            string file = IOPath.Combine(cacheDir, "mod-meta-v1.json");
+            string tmp = file + ".tmp";
+            File.WriteAllText(tmp, JsonSerializer.Serialize(new MetaDiskFile { Version = 1, Entries = entries }));
+            File.Move(tmp, file, true);
+        }
+        catch { }
     }
 
     private static void ReadMeta(Stream fs, ModEntry e)

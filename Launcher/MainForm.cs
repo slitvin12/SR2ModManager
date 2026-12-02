@@ -92,7 +92,7 @@ internal sealed partial class MainForm : Form
     private bool _lastBanner;
     private (Size, int) _rootLayoutKey;
     private DateTime _logStamp;
-    private bool _busy, _closingAfterLaunch;
+    private bool _busy, _closingAfterLaunch, _gamePollBusy;
     private string? _backupsFor;
     private List<BackupInfo> _backups = new();
     private string? _userData;
@@ -107,6 +107,7 @@ internal sealed partial class MainForm : Form
     {
         _store = store;
         _render = render;
+        var gameCheck = render?.AssumeRunning != null ? null : System.Threading.Tasks.Task.Run(ModStore.IsGameRunning);
         // стиль — до создания списка и панелей: они берут размеры и цвета активного дизайна
         var paletteBefore = Theme.P;
         LoadUi(store, render);
@@ -119,7 +120,7 @@ internal sealed partial class MainForm : Form
         _details = new DetailsView(_m);
         _icons = new IconCache(_list, store) { Sync = render != null && !render.Bench };
         _list.Icons = _icons;
-        _icons.Ready += id => _list.InvalidateCard(id);
+        _icons.Ready += id => { _list.InvalidateIcon(id); _list.InvalidateCard(id); };
         SetupDock();
 
         Text = "SR2 Mod Manager — Slime Rancher 2";
@@ -204,21 +205,12 @@ internal sealed partial class MainForm : Form
         _debounce.Tick += (_, _) => OnDebounce();
         _catalogDebounce.Tick += (_, _) => { _catalogDebounce.Stop(); StartCatalogScan(); };
 
-        // перетаскивание файлов модов в окно
-        foreach (Control c in new Control[] { this, _root, _chips, _filter, _banner, _list, _grip, _dock, _details, _problems, _hooks, _logs, _changes, _status, _side, _bar })
-        {
-            c.AllowDrop = true;
-            c.DragEnter += OnDragEnter;
-            c.DragOver += OnDragEnter;
-            c.DragLeave += (_, _) => _list.DropHint = false;
-            c.DragDrop += OnDragDrop;
-        }
         // элементы, созданные до выбора стиля (поля формы), — в цвета активного дизайна
         Theme.Retint(this, paletteBefore, Theme.P);
         SyncDesignChrome();
         HandleCreated += (_, _) => ApplyTitleBar();
 
-        _m.GameRunning = render?.AssumeRunning ?? ModStore.IsGameRunning();
+        _m.GameRunning = render?.AssumeRunning ?? gameCheck!.GetAwaiter().GetResult();
         _m.GameStarted = _m.GameRunning && render == null ? GameStartTime() : render?.AssumeRunning == true ? DateTime.Now.AddMinutes(-83) : null;
         Reload(false);
         _launchVia.Selected = _m.Cfg.LaunchVia == "exe" ? 1 : 0;
@@ -255,6 +247,15 @@ internal sealed partial class MainForm : Form
     {
         _list.Focus();
         _timer.Start();
+        // перетаскивание файлов модов в окно (после первого кадра, чтобы не запускать OleInitialize до показа)
+        foreach (Control c in new Control[] { this, _root, _chips, _filter, _banner, _list, _grip, _dock, _details, _problems, _hooks, _logs, _changes, _status, _side, _bar })
+        {
+            c.AllowDrop = true;
+            c.DragEnter += OnDragEnter;
+            c.DragOver += OnDragEnter;
+            c.DragLeave += (_, _) => _list.DropHint = false;
+            c.DragDrop += OnDragDrop;
+        }
         try
         {
             if (Directory.Exists(_store.ModsDir))
@@ -285,7 +286,10 @@ internal sealed partial class MainForm : Form
         var prev = keepSel ? new Dictionary<string, bool>(_m.Sel, StringComparer.OrdinalIgnoreCase) : null;
         var prevDisk = keepSel ? _m.CurrentOnDisk() : null;
         try { _m.Cfg = _store.LoadConfig(); } catch { _m.Cfg = ManagerConfig.CreateDefault(); }
-        _m.Mods = _store.Scan();
+        string diskCache = CompatCacheDir ?? _store.ConfigDir;
+        ModStore.LoadMetaCache(diskCache);
+        _m.Mods = _store.Scan(_m.Cfg);
+        if (_render == null) System.Threading.Tasks.Task.Run(() => ModStore.SaveMetaCache(diskCache));
         _m.Pending = _store.LoadPending();
         var sel = _m.CurrentOnDisk();
         if (_m.Pending != null)
@@ -300,7 +304,7 @@ internal sealed partial class MainForm : Form
         _m.Stored = _store.ListAllBackups(_m.Mods);
         _m.RecomputeCatalog();
         _userDataCache.Clear();
-        try { _m.PluginVersion = File.Exists(_store.PluginPath) ? ModStore.Read(_store.PluginPath, true).Version : ""; } catch { _m.PluginVersion = "?"; }
+        try { _m.PluginVersion = File.Exists(_store.PluginPath) ? ModStore.ReadCached(_store.PluginPath, true).Version : ""; } catch { _m.PluginVersion = "?"; }
         _m.PluginStaged = File.Exists(_store.StagedPluginPath);
         _backupsFor = null;
         if (IsHandleCreated || _render != null && !_render.Bench) StartCompatCheck();
@@ -313,6 +317,7 @@ internal sealed partial class MainForm : Form
     /// шапка и наборы — по своим подписям.
     private void RefreshUi()
     {
+        _m.InvalidateDerived();
         _m.Warnings = CheckSelection();
         RecheckCompat();
         // переключили другой мод, а в панели справа ничего не поменялось (отметка, статус, зависимости, совместимость) —
@@ -342,7 +347,42 @@ internal sealed partial class MainForm : Form
 
     // ───────── быстрые фильтры и поиск ─────────
 
-    private int CountIn(CatalogFilter f) => CatalogView.Count(_m.Mods, _m.Available, f, _m.On, _m.HasUpdate, _m.HasProblem);
+    private int _cntVer = -1, _cntAll, _cntInst, _cntOn, _cntOff, _cntProb, _cntUpd, _cntCat;
+    private List<ModEntry>? _sortedAllCache;
+    private (List<ModEntry> Mods, int ModsCount, List<ModEntry> Avail, int AvailCount, ModColumn Col, bool Desc) _sortedAllKey;
+
+    private void EnsureCounts()
+    {
+        if (_cntVer == _m.StateVersion && _cntInst == _m.Mods.Count && _cntAll == _m.Mods.Count + _m.Available.Count) return;
+        _cntVer = _m.StateVersion;
+        _cntInst = _m.Mods.Count;
+        int avail = _m.Available.Count;
+        _cntAll = _cntInst + avail;
+        int on = 0, off = 0, prob = 0, upd = 0;
+        foreach (var m in _m.Mods)
+        {
+            if (_m.On(m.Id)) on++; else off++;
+            if (_m.HasUpdate(m)) upd++;
+            if (_m.HasProblem(m)) prob++;
+        }
+        _cntOn = on; _cntOff = off; _cntProb = prob; _cntUpd = upd;
+        _cntCat = avail + upd;
+    }
+
+    private int CountIn(CatalogFilter f)
+    {
+        EnsureCounts();
+        return f switch
+        {
+            CatalogFilter.Installed => _cntInst,
+            CatalogFilter.Updates => _cntUpd,
+            CatalogFilter.Disabled => _cntOff,
+            CatalogFilter.Problems => _cntProb,
+            CatalogFilter.Enabled => _cntOn,
+            CatalogFilter.Catalog => _cntCat,
+            _ => _cntAll,
+        };
+    }
 
     private static string FilterName(CatalogFilter f) => f switch
     {
@@ -412,15 +452,28 @@ internal sealed partial class MainForm : Form
         _searchQueued = false;
         string text = _search.Text;
         var q = ModSearch.Parse(text);
-        var view = CatalogView.Build(_m.Mods, _m.Available, _filterKind, q, _m.On, _m.HasUpdate, _m.HasProblem);
         int total = CountIn(_filterKind);
+        List<ModEntry> view;
+        string? best = null;
+        bool canCacheAll = _filterKind == CatalogFilter.All && q.IsEmpty
+            && _ui.SortColumn is ModColumn.None or ModColumn.Name or ModColumn.Version or ModColumn.Author or ModColumn.Size;
+        var allKey = (_m.Mods, _m.Mods.Count, _m.Available, _m.Available.Count, _ui.SortColumn, _ui.SortDesc);
+        if (canCacheAll && _sortedAllCache != null && _sortedAllKey == allKey)
+        {
+            view = _sortedAllCache;
+        }
+        else
+        {
+            view = CatalogView.Build(_m.Mods, _m.Available, _filterKind, q, _m.On, _m.HasUpdate, _m.HasProblem);
+            best = view.FirstOrDefault()?.Id;   // лучшее совпадение — до сортировки по колонке
+            view = SortView(view);
+            if (canCacheAll) { _sortedAllCache = view; _sortedAllKey = allKey; }
+        }
         _list.Query = q.IsEmpty ? null : q;
         _search.SetCount(q.IsEmpty ? null : view.Count + " из " + total, view.Count == 0);
         SetEmptyState(q, text.Trim(), total);
         bool newQuery = !q.IsEmpty && !string.Equals(text.Trim(), _lastQuery, StringComparison.OrdinalIgnoreCase);
         _lastQuery = text.Trim();
-        string? best = view.FirstOrDefault()?.Id;   // лучшее совпадение — до сортировки по колонке
-        view = SortView(view);
         _list.SetView(view);
         string? keep = _list.SelectedId;
         bool visible = keep != null && view.Any(v => v.Id.Equals(keep, StringComparison.OrdinalIgnoreCase));
@@ -1395,43 +1448,60 @@ internal sealed partial class MainForm : Form
             if (_hiddenForGame && !Visible) return; // окно в трее до конца игры
         }
         if (_browserWaits.Count > 0 && _tick % 2 == 0) CheckBrowserDownloads();
-        bool running = ModStore.IsGameRunning();
-        if (running != _m.GameRunning)
+        if (!_gamePollBusy)
         {
-            _m.GameRunning = running;
-            _m.GameStarted = running ? GameStartTime() : null;
-            string? msg = null;
-            if (!running && _store.TryApplyStagedPluginUpdate(out var m)) msg = m;
-            Reload(true);
-            if (running) Toast(Tone.Info, "Игра запущена — моды заняты до выхода. Изменения можно запланировать.");
-            else Toast(Tone.Ok, "Игра закрыта — изменения можно применять." + (msg != null ? " " + msg : ""));
-            return;
-        }
-        if (running && _tick % 4 == 0)
-        {
-            try
+            _gamePollBusy = true;
+            System.Threading.Tasks.Task.Run(() => ModStore.IsGameRunning()).ContinueWith(t =>
             {
-                var fi = new FileInfo(_store.MelonLogPath);
-                if (fi.Exists && fi.LastWriteTime != _logStamp)
+                if (IsDisposed || !IsHandleCreated) { _gamePollBusy = false; return; }
+                try
                 {
-                    _m.Log = _store.ReadMelonLog(_m.Mods);
-                    _logStamp = _m.Log?.Updated ?? fi.LastWriteTime;
-                    _m.RecomputeCatalog(); // «устарел» определяется по журналу
-                    RefreshUi();
+                    BeginInvoke(new Action(() =>
+                    {
+                        _gamePollBusy = false;
+                        if (IsDisposed) return;
+                        bool running = t.Status == System.Threading.Tasks.TaskStatus.RanToCompletion && t.Result;
+                        if (running != _m.GameRunning)
+                        {
+                            _m.GameRunning = running;
+                            _m.GameStarted = running ? GameStartTime() : null;
+                            string? msg = null;
+                            if (!running && _store.TryApplyStagedPluginUpdate(out var m)) msg = m;
+                            Reload(true);
+                            if (running) Toast(Tone.Info, "Игра запущена — моды заняты до выхода. Изменения можно запланировать.");
+                            else Toast(Tone.Ok, "Игра закрыта — изменения можно применять." + (msg != null ? " " + msg : ""));
+                            return;
+                        }
+                        if (running && _tick % 4 == 0)
+                        {
+                            try
+                            {
+                                var fi = new FileInfo(_store.MelonLogPath);
+                                if (fi.Exists && fi.LastWriteTime != _logStamp)
+                                {
+                                    _m.Log = _store.ReadMelonLog(_m.Mods);
+                                    _logStamp = _m.Log?.Updated ?? fi.LastWriteTime;
+                                    _m.RecomputeCatalog(); // «устарел» определяется по журналу
+                                    RefreshUi();
+                                }
+                            }
+                            catch { }
+                        }
+                    }));
                 }
-            }
-            catch { }
+                catch { _gamePollBusy = false; }
+            });
         }
         // вкладка «Логи» — хвост Latest.log, пока игра пишет журнал (проверка — размер и время файла)
         // открыт журнал и игра пишет — каждый тик (дочитываются только новые строки), иначе — через тик; свёрнутое окно ждёт
-        bool liveLog = running && _dock.Active == DockTab.Logs && !_dock.Collapsed;
+        bool liveLog = _m.GameRunning && _dock.Active == DockTab.Logs && !_dock.Collapsed;
         if (WindowState != FormWindowState.Minimized && (liveLog || _tick % 2 == 0) && LoadLogTail())
         {
             RefreshLogsOnly();
             if (_dock.Active == DockTab.Logs) SyncDockTools();
         }
         if (_toastUntil != default && DateTime.Now >= _toastUntil) { _toastUntil = default; UpdateStatus(); }
-        if (_tick % 4 == 0 || running) SyncShellChrome();
+        if (_tick % 4 == 0 || _m.GameRunning) SyncShellChrome();
     }
 
     private void OnFs(object? sender, FileSystemEventArgs e)
@@ -1604,17 +1674,20 @@ internal sealed partial class MainForm : Form
         if (_m.Compat != null && key == _m.CompatKey) return;
         try
         {
-            _m.Compat = CompatChecker.Check(_m.Mods, _m.Manifests, _m.On, _m.Env, _m.Log);
+            _m.Compat = CompatChecker.Recheck(_m.Compat, _m.Mods, _m.Manifests, _m.On, _m.Env, _m.Log);
             _m.CompatKey = key;
         }
         catch { }
     }
 
     private static (LoaderEnv Env, Dictionary<string, ModManifest> Manifests, CompatReport Report) RunCompat(
-        ModStore store, List<ModEntry> mods, Dictionary<string, bool> sel, MelonLogInfo? log, string? cacheDir)
+        ModStore store, List<ModEntry> mods, Dictionary<string, bool> sel, MelonLogInfo? log, string? cacheDir, bool saveDiskCache)
     {
+        string diskCache = cacheDir ?? store.ConfigDir;
+        ManifestReader.LoadDiskCache(diskCache);
         var env = LoaderEnv.Detect(store, true, cacheDir);
         var mfs = CompatChecker.ReadManifests(mods);
+        if (saveDiskCache) System.Threading.Tasks.Task.Run(() => ManifestReader.SaveDiskCache(diskCache));
         var rep = CompatChecker.Check(mods, mfs, id => sel.TryGetValue(id, out var v) && v, env, log);
         return (env, mfs, rep);
     }
@@ -1628,13 +1701,14 @@ internal sealed partial class MainForm : Form
         var sel = new Dictionary<string, bool>(_m.Sel, StringComparer.OrdinalIgnoreCase);
         var log = _m.Log;
         string? cache = CompatCacheDir;
+        bool saveDisk = _render == null;
         var store = _store;
         if (_render != null && !_render.Bench)
         {
             var sw = Stopwatch.StartNew();
             try
             {
-                var (env, mfs, rep) = RunCompat(store, mods, sel, log, cache);
+                var (env, mfs, rep) = RunCompat(store, mods, sel, log, cache, false);
                 CompatMs = sw.Elapsed.TotalMilliseconds;
                 ApplyCompat(gen, env, mfs, rep, sel, false);
             }
@@ -1647,7 +1721,7 @@ internal sealed partial class MainForm : Form
             var sw = Stopwatch.StartNew();
             long a0 = GC.GetAllocatedBytesForCurrentThread();
             LoaderEnv? env = null; Dictionary<string, ModManifest>? mfs = null; CompatReport? rep = null;
-            try { (env, mfs, rep) = RunCompat(store, mods, sel, log, cache); } catch { }
+            try { (env, mfs, rep) = RunCompat(store, mods, sel, log, cache, saveDisk); } catch { }
             double ms = sw.Elapsed.TotalMilliseconds;
             CompatAllocBytes = GC.GetAllocatedBytesForCurrentThread() - a0;
             try
@@ -1667,6 +1741,7 @@ internal sealed partial class MainForm : Form
         {
             _m.Env = env; _m.Manifests = mfs; _m.Compat = rep;
             _m.CompatKey = KeyOf(sel);
+            _m.InvalidateDerived();
         }
         if (refresh) RefreshUi();   // отметки могли поменяться — RecheckCompat пересчитает под текущие
     }

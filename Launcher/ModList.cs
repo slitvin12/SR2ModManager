@@ -58,8 +58,9 @@ internal sealed class ModList : Canvas
     private int _groupAt = -1;               // индекс первого доступного (не установленного) мода в View
     private readonly Dictionary<string, int> _index = new(StringComparer.OrdinalIgnoreCase);
 
-    // плавная прокрутка колесом
-    private readonly System.Windows.Forms.Timer _wheel = new() { Interval = 10 };
+    // плавная прокрутка колесом (VSync через FrameClock)
+    private readonly Action _wheelStep, _hoverStep;
+    private bool _wheelActive, _hoverActive;
     private int _animFrom, _animTo;
     private long _animStart;
     private const int WheelMs = 150;
@@ -67,15 +68,21 @@ internal sealed class ModList : Canvas
     // плавное наведение строк: строка под мышью проявляется за ~90 мс, покинутая — гаснет за ~200 мс
     // (обе картинки строки — из кэша, на переходе вторая рисуется поверх первой с прозрачностью)
     private readonly Dictionary<string, (float From, float To, double Start, int Ms)> _hoverFx = new(StringComparer.OrdinalIgnoreCase);
-    private readonly System.Windows.Forms.Timer _hoverTimer = new() { Interval = 10 };
     private string? _hoverId;
     private (string Id, bool On)? _forceHover;
 
-    // кэш готовых карточек: подпись → картинка
+    // кэш готовых карточек: подпись → нативный DIB-буфер (32bppPArgb)
     public static bool CacheEnabled = true;
-    private sealed class Cached { public Bitmap Bmp = null!; public long Used; }
+    private sealed class Cached { public DibSurface Dib = null!; public long Used; }
     private readonly Dictionary<string, Cached> _cache = new();
     private readonly Dictionary<string, string> _shown = new(StringComparer.OrdinalIgnoreCase); // Id → подпись нарисованной карточки
+    private readonly Dictionary<(int Index, int Flags), CardInfo> _infoCache = new();
+    private (int StateVer, int W, int Dpi, int Gen, ListMode Mode, string Query, string Sel, int Count, int GroupAt, int Bg) _infoKey;
+    private readonly ImageAttributes _fadeIa = new();
+    private readonly ColorMatrix _fadeCm = new();
+    private bool _hitsStale;
+    private struct PaintItem { public CardInfo C; public Rectangle R; public bool Fading; public float Hv; public DibSurface? B0, B1; }
+    private readonly List<PaintItem> _paintBatch = new();
     private long _clock;
     private int _cacheW = -1;
     private Rectangle _clip;
@@ -96,8 +103,8 @@ internal sealed class ModList : Canvas
         _m = m;
         SetStyle(ControlStyles.Selectable, true);
         TabStop = true;
-        _wheel.Tick += (_, _) => WheelStep();
-        _hoverTimer.Tick += (_, _) => HoverTick();
+        _wheelStep = WheelStep;
+        _hoverStep = HoverTick;
         _mode = Mode;
     }
 
@@ -117,24 +124,30 @@ internal sealed class ModList : Canvas
         float from = HoverFx(id, out _);
         if (Math.Abs(from - to) < 0.01f) { _hoverFx.Remove(id); return; }
         _hoverFx[id] = (from, to, Anim.Now, ms);
-        if (!_hoverTimer.Enabled) _hoverTimer.Start();
+        if (!_hoverActive) { _hoverActive = true; FrameClock.Subscribe(this, _hoverStep); }
     }
 
     private void HoverTick()
     {
-        if (IsDisposed) { _hoverTimer.Stop(); return; }
+        if (IsDisposed) { _hoverActive = false; FrameClock.Unsubscribe(_hoverStep); return; }
         foreach (var id in _hoverFx.Keys.ToList())
         {
             InvalidateCard(id);
             HoverFx(id, out bool active);
             if (!active) _hoverFx.Remove(id); // последний кадр — уже обычная картинка строки
         }
-        if (_hoverFx.Count == 0) _hoverTimer.Stop();
+        if (_hoverFx.Count == 0) { _hoverActive = false; FrameClock.Unsubscribe(_hoverStep); }
     }
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing) { _wheel.Dispose(); _hoverTimer.Dispose(); ClearCache(); }
+        if (disposing)
+        {
+            StopWheel();
+            if (_hoverActive) { _hoverActive = false; FrameClock.Unsubscribe(_hoverStep); }
+            ClearCache();
+            _fadeIa.Dispose();
+        }
         base.Dispose(disposing);
     }
 
@@ -227,6 +240,7 @@ internal sealed class ModList : Canvas
         _groupAt = group;
         _index.Clear();
         for (int i = 0; i < view.Count; i++) _index.TryAdd(view[i].Id, i);
+        if (!same) _infoCache.Clear();
         int before = _scroll;
         ClampScroll();
         // тот же список — перерисовать только изменившиеся карточки
@@ -239,10 +253,18 @@ internal sealed class ModList : Canvas
         if (string.Equals(SelectedId, id, StringComparison.OrdinalIgnoreCase)) { if (ensureVisible) EnsureVisible(); return; }
         string? old = SelectedId;
         SelectedId = id;
+        _infoCache.Clear();
         if (ensureVisible) EnsureVisible();
         InvalidateCard(old);
         InvalidateCard(id);
         SelectionChanged?.Invoke();
+    }
+
+    public void InvalidateIcon(string? id)
+    {
+        int idx = IndexOf(id);
+        if (idx < 0 || _infoCache.Count == 0) return;
+        foreach (var k in _infoCache.Keys.Where(k => k.Index == idx).ToList()) _infoCache.Remove(k);
     }
 
     public void ScrollToTop() { StopWheel(); if (_scroll != 0) { _scroll = 0; InvalidateRows(); } }
@@ -303,7 +325,7 @@ internal sealed class ModList : Canvas
         if (!string.Equals(hid, _hoverId, StringComparison.OrdinalIgnoreCase))
         {
             // во время прокрутки колесом строки под курсором меняются слишком быстро — там без переходов
-            if (Anim.Enabled && CacheEnabled && !_wheel.Enabled && IsHandleCreated) { StartHoverFx(_hoverId, 0f, 200); StartHoverFx(hid, 1f, 90); }
+            if (Anim.Enabled && CacheEnabled && !_wheelActive && IsHandleCreated) { StartHoverFx(_hoverId, 0f, 200); StartHoverFx(hid, 1f, 90); }
             else _hoverFx.Clear();
             _hoverId = hid;
         }
@@ -370,17 +392,18 @@ internal sealed class ModList : Canvas
 
     /// Сколько картинок держать. Список теперь во всю ширину окна (детали — в нижней панели), картинки вдвое шире
     /// прежних — карточкам ~24 МБ (12–128 шт.), чтобы при прокрутке назад вмещалось столько же, сколько раньше;
-    /// у таблицы строки низкие и их за тот же сдвиг проходит втрое больше — ей ~32 МБ (до 384 строк).
+    /// у таблицы строки низкие и их за тот же сдвиг проходит втрое больше — ей до 256 строк (экономия GDI-дескрипторов).
     private int CacheMax => IsTable
-        ? Math.Clamp((int)(32L * 1024 * 1024 / Math.Max(1L, (long)Math.Max(1, CardW) * Math.Max(1, CardH) * 4)), 24, 384)
+        ? Math.Clamp((int)(32L * 1024 * 1024 / Math.Max(1L, (long)Math.Max(1, CardW) * Math.Max(1, CardH) * 4)), 24, 256)
         : Math.Clamp((int)(24L * 1024 * 1024 / Math.Max(1L, (long)Math.Max(1, CardW) * Math.Max(1, CardH) * 4)), 12, 128);
 
     private void ClearCache()
     {
-        foreach (var c in _cache.Values) c.Bmp.Dispose();
+        foreach (var c in _cache.Values) c.Dib.Dispose();
         _cache.Clear();
         _shown.Clear();
-        _headBmp?.Dispose(); _headBmp = null; _headSig = "";
+        _infoCache.Clear();
+        _headDib?.Dispose(); _headDib = null; _headSig = "";
     }
 
     private void TrimCache()
@@ -389,7 +412,7 @@ internal sealed class ModList : Canvas
         if (_cache.Count <= max) return;
         foreach (var kv in _cache.OrderBy(kv => kv.Value.Used).Take(_cache.Count - max * 3 / 4).ToList())
         {
-            kv.Value.Bmp.Dispose();
+            kv.Value.Dib.Dispose();
             _cache.Remove(kv.Key);
         }
     }
@@ -658,9 +681,9 @@ internal sealed class ModList : Canvas
         int one = Math.Max(1, Px(1));
         Color baseBg = c.Conflict ? Theme.OrangeTint : c.Avail ? Theme.Mix(Theme.Cream, Theme.HeaderBg, 0.5f) : Theme.Cream;
         Color bg = c.Sel ? Theme.Selected : c.Hover ? (c.Conflict || c.Avail ? Theme.Mix(baseBg, Theme.Navy, 0.03f) : Theme.RowHover) : baseBg;
-        using (var b = new SolidBrush(bg)) g.FillRectangle(b, r.X, r.Y, r.Width, r.Height - one);
-        using (var b = new SolidBrush(Theme.Mix(Theme.Cream, Theme.Line, 0.43f))) g.FillRectangle(b, r.X, r.Bottom - one, r.Width, one);
-        if (c.Sel) using (var b = new SolidBrush(Theme.Teal)) g.FillRectangle(b, r.X, r.Y, Px(2), r.Height - one);
+        g.FillRectangle(Theme.Brush(bg), r.X, r.Y, r.Width, r.Height - one);
+        g.FillRectangle(Theme.Brush(Theme.Mix(Theme.Cream, Theme.Line, 0.43f)), r.X, r.Bottom - one, r.Width, one);
+        if (c.Sel) g.FillRectangle(Theme.Brush(Theme.Teal), r.X, r.Y, Px(2), r.Height - one);
 
         var tg = O(c.Tg);
         if (c.Avail) DrawInstallButton(g, c, tg);
@@ -756,6 +779,7 @@ internal sealed class ModList : Canvas
         public bool Sel, Avail, On, Hover, HTgl, HInst, DInst, Readable, ShowIcon, NoDesc, Alt, Pending, AuthorDot, Conflict;
         public Color Accent;
         public (string Text, Color Bg, Color Fg, string Tip) St;
+        public string StTipPrefix = "";
         public Rectangle Tg, Ico, Pill;
         public Bitmap? Img;
         public long ImgSerial;
@@ -781,24 +805,36 @@ internal sealed class ModList : Canvas
     private CardInfo Info(ModEntry m, int w, int index)
     {
         string id = m.Id;
-        var c = new CardInfo { M = m, W = w, H = CardH, Index = index, Mode = Mode };
         string? hid = HoverKey == null ? null : KeyId(HoverKey);
-        c.Sel = string.Equals(id, SelectedId, StringComparison.OrdinalIgnoreCase);
-        c.Avail = m.Available;
-        c.HTgl = IsHover("tgl:" + id);
-        c.HInst = IsHover("inst:" + id);
-        c.DInst = IsDown("inst:" + id);
-        c.Hover = hid != null && hid.Equals(id, StringComparison.OrdinalIgnoreCase);
+        bool sel = string.Equals(id, SelectedId, StringComparison.OrdinalIgnoreCase);
+        bool htgl = IsHover("tgl:" + id);
+        bool hinst = IsHover("inst:" + id);
+        bool dinst = IsDown("inst:" + id);
+        bool hover = hid != null && hid.Equals(id, StringComparison.OrdinalIgnoreCase);
         if (_forceHover is { } fh && string.Equals(fh.Id, id, StringComparison.OrdinalIgnoreCase))
         {
-            c.Hover = fh.On;
-            if (!fh.On) { c.HTgl = false; c.HInst = false; c.DInst = false; }
+            hover = fh.On;
+            if (!fh.On) { htgl = false; hinst = false; dinst = false; }
         }
+        int flags = (sel ? 1 : 0) | (hover ? 2 : 0) | (htgl ? 4 : 0) | (hinst ? 8 : 0) | (dinst ? 16 : 0);
+        var ikey = (_m.StateVersion, w, DeviceDpi, Theme.Generation, Mode, Query?.Text ?? "", SelectedId ?? "", View.Count, _groupAt, BackColor.ToArgb());
+        if (_infoKey != ikey) { _infoCache.Clear(); _infoKey = ikey; }
+        if (_forceHover == null && _infoCache.TryGetValue((index, flags), out var cached) && ReferenceEquals(cached.M, m))
+            return cached;
+
+        var c = new CardInfo { M = m, W = w, H = CardH, Index = index, Mode = Mode };
+        c.Sel = sel;
+        c.Avail = m.Available;
+        c.HTgl = htgl;
+        c.HInst = hinst;
+        c.DInst = dinst;
+        c.Hover = hover;
         c.On = _m.On(id);
         c.Pending = !c.Avail && c.On != m.Enabled;
         c.Readable = m.Readable;
         c.Accent = _m.Accent(m);
         c.St = _m.Status(m);
+        c.StTipPrefix = c.St.Text.Length > 0 ? char.ToUpperInvariant(c.St.Text[0]) + c.St.Text.Substring(1) + ": " + c.St.Tip + "\n" : "";
         c.Alt = index % 2 == 1;
         switch (c.Mode)
         {
@@ -807,6 +843,7 @@ internal sealed class ModList : Canvas
             default: LayoutCapsule(c); break;
         }
         c.Sig = Signature(c);
+        if (_forceHover == null) _infoCache[(index, flags)] = c;
         return c;
     }
 
@@ -1248,7 +1285,7 @@ internal sealed class ModList : Canvas
         var area = Rectangle.Intersect(clip, new Rectangle(0, TopH, Width, ViewH));
         if (area.Width <= 0 || area.Height <= 0) return;
         int w = CardW, pad = Pad, bottom = Height;
-        using var b = new SolidBrush(Flat ? Theme.Cream : Theme.Paper);
+        var b = Theme.Brush(Flat ? Theme.Cream : Theme.Paper);
         void Fill(int x, int y, int fw, int fh)
         {
             var q = Rectangle.Intersect(new Rectangle(x, y, fw, fh), area);
@@ -1256,6 +1293,14 @@ internal sealed class ModList : Canvas
         }
         Fill(0, TopH, pad, ViewH);                          // слева от строк
         Fill(pad + w, TopH, Width - pad - w, ViewH);         // справа: поле и полоса прокрутки
+        if (Gap == 0 && _groupAt < 0)
+        {
+            int rowsTop = TopH + Pad - _scroll;
+            int rowsBot = rowsTop + View.Count * CardH;
+            if (rowsTop > TopH) Fill(pad, TopH, w, Math.Min(bottom, rowsTop) - TopH);
+            if (rowsBot < bottom) Fill(pad, Math.Max(TopH, rowsBot), w, bottom - Math.Max(TopH, rowsBot));
+            return;
+        }
         int y = TopH;                                        // по высоте — промежутки между строками, сверху и снизу
         var (a, z) = VisibleRange();
         for (int i = a; i <= z && y < bottom; i++)
@@ -1270,30 +1315,36 @@ internal sealed class ModList : Canvas
     protected override void Draw(Graphics g)
     {
         if (_gen != Theme.Generation || _mode != Mode) { ClearCache(); _cacheW = -1; _colsW = -1; _gen = Theme.Generation; _mode = Mode; }
-        if (View.Count == 0) { DrawEmpty(g); if (_drop) DrawDrop(g); return; }
+        if (View.Count == 0) { _hitsStale = false; DrawEmpty(g); if (_drop) DrawDrop(g); return; }
         int w = CardW;
         if (w != _cacheW) { ClearCache(); _cacheW = w; }
         bool table = IsTable;
+        bool buildHits = !_wheelActive;
+        _hitsStale = !buildHits;
         var clip = Rectangle.Inflate(_clip, ShadowMargin, ShadowMargin);
+        var rowsViewport = TopH > 0 ? new Rectangle(0, TopH, Width, ViewH) : ClientRectangle;
+        var rowsClip = Rectangle.Intersect(rowsViewport, _clip);
         var state = g.Save();
-        if (TopH > 0) g.SetClip(new Rectangle(0, TopH, Width, ViewH), CombineMode.Intersect);
+        if (TopH > 0) g.SetClip(rowsViewport, CombineMode.Intersect);
         if (_groupAt >= 0)
         {
             var hr = new Rectangle(Pad, TopH + CardTop(_groupAt) - HeaderH - _scroll, w, HeaderH);
             if (hr.IntersectsWith(_clip)) DrawGroupHeader(g, hr);
         }
         var (a, b) = VisibleRange();
+        _paintBatch.Clear();
         for (int i = a; i <= b; i++)
         {
             var r = CardRect(i);
             var c = Info(View[i], w, i);
-            if (r.Bottom > TopH) AddCardHits(c, Rectangle.Intersect(r, new Rectangle(0, TopH, Width, ViewH)), r); // зоны — у всех видимых, даже если рисуется одна карточка
-            if (r.IntersectsWith(clip)) PaintCard(g, c, r);
+            if (buildHits && r.Bottom > TopH) AddCardHits(c, Rectangle.Intersect(r, rowsViewport), r); // зоны — у всех видимых, даже если рисуется одна карточка
+            if (r.IntersectsWith(clip)) QueueCard(g, c, r);
         }
+        FlushBatch(g, rowsClip);
         g.Restore(state);
         if (table)
         {
-            if (TopH > 0) DrawTableHeader(g, w, _clip.Top < TopH); // зоны колонок нужны всегда, рисунок — если шапку задели
+            if (TopH > 0) DrawTableHeader(g, w, _clip.Top < TopH, buildHits); // зоны колонок нужны всегда, рисунок — если шапку задели
             if (!Flat) DrawTableFrame(g);                           // «Компактный» — без рамки: таблица во всю ширину
         }
         if (HasBar)
@@ -1304,7 +1355,24 @@ internal sealed class ModList : Canvas
         if (_drop) DrawDrop(g);
     }
 
-    private void PaintCard(Graphics g, CardInfo c, Rectangle r)
+    private void EnsureHits()
+    {
+        if (!_hitsStale) return;
+        _hitsStale = false;
+        Hits.Clear();
+        if (View.Count == 0) return;
+        int w = CardW;
+        var rowsViewport = TopH > 0 ? new Rectangle(0, TopH, Width, ViewH) : ClientRectangle;
+        var (a, b) = VisibleRange();
+        for (int i = a; i <= b; i++)
+        {
+            var r = CardRect(i);
+            if (r.Bottom > TopH) AddCardHits(Info(View[i], w, i), Rectangle.Intersect(r, rowsViewport), r);
+        }
+        if (IsTable && TopH > 0) AddHeaderHits(w);
+    }
+
+    private void QueueCard(Graphics g, CardInfo c, Rectangle r)
     {
         CardsDrawn++;
         _shown[c.M.Id] = c.Sig;
@@ -1312,48 +1380,61 @@ internal sealed class ModList : Canvas
         float hv = 0f;
         bool fading = false;
         if (_hoverFx.Count > 0 && !c.Sel) { hv = HoverFx(c.M.Id, out fading); fading &= hv > 0.004f && hv < 0.996f; }
-        var im = g.InterpolationMode; var pm = g.PixelOffsetMode; var cm = g.CompositingMode;
-        g.InterpolationMode = InterpolationMode.NearestNeighbor;
-        g.PixelOffsetMode = PixelOffsetMode.Half;
-        var dst = new Rectangle(r.X, r.Y, c.W, c.H);
         if (fading)
-        {   // переход наведения: строка «в покое», поверх неё — «под мышью» с прозрачностью hv
+        {
             var off = c.Hover ? WithHover(c, false) : c;
             var on = c.Hover ? c : WithHover(c, true);
-            if (Theme.Spec.Shadows) Theme.Shadow(g, r, CardRadius(c), Px(7), (int)Math.Round(12 * hv));
-            var b0 = CardBitmap(off);
-            g.CompositingMode = CompositingMode.SourceCopy;
-            g.DrawImage(b0, dst, 0, 0, c.W, c.H, GraphicsUnit.Pixel);
-            var b1 = CardBitmap(on);
-            g.CompositingMode = CompositingMode.SourceOver;
-            using var ia = new ImageAttributes();
-            ia.SetColorMatrix(new ColorMatrix { Matrix33 = hv });
-            g.DrawImage(b1, dst, 0, 0, c.W, c.H, GraphicsUnit.Pixel, ia);
+            _paintBatch.Add(new PaintItem { C = c, R = r, Fading = true, Hv = hv, B0 = CardDib(off), B1 = CardDib(on) });
         }
         else
         {
-            // тень выходит за края картинки — её рисуем вживую, а в углах картинки она уже есть
-            if ((c.Sel || c.Hover) && Theme.Spec.Shadows) Theme.Shadow(g, r, CardRadius(c), Px(7), c.Sel ? 20 : 12);
-            var bmp = CardBitmap(c);
+            _paintBatch.Add(new PaintItem { C = c, R = r, Fading = false, Hv = 0f, B0 = CardDib(c), B1 = null });
+        }
+    }
+
+    private void FlushBatch(Graphics g, Rectangle rowsClip)
+    {
+        if (_paintBatch.Count == 0) return;
+        bool shadows = Theme.Spec.Shadows;
+        var im = g.InterpolationMode; var pm = g.PixelOffsetMode; var cm = g.CompositingMode;
+        g.InterpolationMode = InterpolationMode.NearestNeighbor;
+        g.PixelOffsetMode = PixelOffsetMode.Half;
+        foreach (var cur in _paintBatch)
+        {
+            if (shadows && (cur.Fading || cur.C.Sel || cur.C.Hover))
+                Theme.Shadow(g, cur.R, CardRadius(cur.C), Px(7), cur.Fading ? (int)Math.Round(12 * cur.Hv) : cur.C.Sel ? 20 : 12);
+            var dst = Rectangle.Intersect(cur.R, rowsClip);
+            if (dst.Width <= 0 || dst.Height <= 0 || cur.B0 == null) continue;
+            int sx = dst.X - cur.R.X, sy = dst.Y - cur.R.Y;
             g.CompositingMode = CompositingMode.SourceCopy;
-            g.DrawImage(bmp, dst, 0, 0, c.W, c.H, GraphicsUnit.Pixel);
+            g.DrawImage(cur.B0.Bmp, dst, sx, sy, dst.Width, dst.Height, GraphicsUnit.Pixel);
+            if (cur.Fading && cur.B1 != null)
+            {
+                g.CompositingMode = CompositingMode.SourceOver;
+                _fadeCm.Matrix33 = cur.Hv;
+                _fadeIa.SetColorMatrix(_fadeCm);
+                g.DrawImage(cur.B1.Bmp, dst, sx, sy, dst.Width, dst.Height, GraphicsUnit.Pixel, _fadeIa);
+            }
         }
         g.InterpolationMode = im; g.PixelOffsetMode = pm; g.CompositingMode = cm;
+        _paintBatch.Clear();
     }
 
     /// Готовая картинка карточки из кэша (или нарисовать и запомнить).
-    private Bitmap CardBitmap(CardInfo c)
+    private DibSurface? CardDib(CardInfo c)
     {
         if (!_cache.TryGetValue(c.Sig, out var e))
         {
             CacheMisses++;
-            e = new Cached { Bmp = RenderCard(c), Used = ++_clock };
+            var dib = RenderCard(c);
+            if (dib == null) return null;
+            e = new Cached { Dib = dib, Used = ++_clock };
             _cache[c.Sig] = e;
             TrimCache();
         }
         else CacheHits++;
         e.Used = ++_clock;
-        return e.Bmp;
+        return e.Dib;
     }
 
     /// Та же карточка, но с наведением / без (для плавного перехода).
@@ -1364,65 +1445,7 @@ internal sealed class ModList : Canvas
         finally { _forceHover = null; }
     }
 
-    // ── картинка карточки для кэша рисуется в DIB-секции через HDC — как буфер WinForms на экране:
-    // иначе GDI-текст (TextRenderer, ClearType) на Bitmap из GDI+ сглаживается по чёрному и получает тёмную кайму.
-    [StructLayout(LayoutKind.Sequential)]
-    private struct BITMAPINFOHEADER
-    {
-        public int biSize, biWidth, biHeight; public short biPlanes, biBitCount;
-        public int biCompression, biSizeImage, biXPelsPerMeter, biYPelsPerMeter, biClrUsed, biClrImportant;
-    }
-    [DllImport("gdi32.dll")] private static extern IntPtr CreateCompatibleDC(IntPtr hdc);
-    [DllImport("gdi32.dll")] private static extern IntPtr CreateDIBSection(IntPtr hdc, ref BITMAPINFOHEADER bmi, uint usage, out IntPtr bits, IntPtr section, uint offset);
-    [DllImport("gdi32.dll")] private static extern IntPtr SelectObject(IntPtr hdc, IntPtr obj);
-    [DllImport("gdi32.dll")] private static extern bool DeleteObject(IntPtr obj);
-    [DllImport("gdi32.dll")] private static extern bool DeleteDC(IntPtr hdc);
-    [DllImport("gdi32.dll")] private static extern bool GdiFlush();
-    [DllImport("kernel32.dll", EntryPoint = "RtlMoveMemory")] private static extern void CopyMemory(IntPtr dst, IntPtr src, UIntPtr count);
-
-    private Bitmap RenderCard(CardInfo c) => RenderDib(c.W, c.H, g => DrawItem(g, c, 0, 0));
-
-    private Bitmap RenderDib(int width, int height, Action<Graphics> draw)
-    {
-        int w = Math.Max(1, width), h = Math.Max(1, height);
-        var bmp = new Bitmap(w, h, PixelFormat.Format32bppRgb);
-        var bmi = new BITMAPINFOHEADER { biSize = Marshal.SizeOf<BITMAPINFOHEADER>(), biWidth = w, biHeight = -h, biPlanes = 1, biBitCount = 32 };
-        IntPtr dc = CreateCompatibleDC(IntPtr.Zero), dib = IntPtr.Zero, old = IntPtr.Zero, bits = IntPtr.Zero;
-        try
-        {
-            if (dc != IntPtr.Zero) dib = CreateDIBSection(dc, ref bmi, 0, out bits, IntPtr.Zero, 0);
-            if (dib == IntPtr.Zero || bits == IntPtr.Zero)
-            {   // GDI не дала буфер — рисуем как есть (текст может быть чуть темнее)
-                using var bg = Graphics.FromImage(bmp);
-                bg.SmoothingMode = SmoothingMode.AntiAlias; bg.PixelOffsetMode = PixelOffsetMode.Half;
-                bg.Clear(BackColor); draw(bg);
-                return bmp;
-            }
-            old = SelectObject(dc, dib);
-            using (var g = Graphics.FromHdc(dc))
-            {
-                g.SmoothingMode = SmoothingMode.AntiAlias;
-                g.PixelOffsetMode = PixelOffsetMode.Half;
-                g.Clear(BackColor);
-                draw(g);
-            }
-            GdiFlush();
-            var d = bmp.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.WriteOnly, PixelFormat.Format32bppRgb);
-            try
-            {
-                if (d.Stride == w * 4) CopyMemory(d.Scan0, bits, (UIntPtr)(uint)(w * 4 * h));
-                else for (int y = 0; y < h; y++) CopyMemory(d.Scan0 + y * d.Stride, bits + y * w * 4, (UIntPtr)(uint)(w * 4));
-            }
-            finally { bmp.UnlockBits(d); }
-            return bmp;
-        }
-        finally
-        {
-            if (old != IntPtr.Zero) SelectObject(dc, old);
-            if (dib != IntPtr.Zero) DeleteObject(dib);
-            if (dc != IntPtr.Zero) DeleteDC(dc);
-        }
-    }
+    private DibSurface? RenderCard(CardInfo c) => DibSurface.Render(c.W, c.H, BackColor, g => DrawItem(g, c, 0, 0), DibSurface.SharedDc);
 
     private float CardRadius(CardInfo c) => c.Mode switch
     {
@@ -1627,12 +1650,11 @@ internal sealed class ModList : Canvas
         foreach (var x in c.Cells)
             if (x.Tip != null) AddHit(O(x.R), "tag:" + id + ":" + x.Col, () => Select(id), x.Tip, Menu, false);
         var tg = O(Rectangle.Inflate(c.Tg, c.Mode == ListMode.Table ? Px(10) : Px(8), c.Mode == ListMode.Table ? Px(6) : Px(10)));
-        string stTip = c.St.Text.Length > 0 ? char.ToUpperInvariant(c.St.Text[0]) + c.St.Text.Substring(1) + ": " + c.St.Tip + "\n" : "";
         if (c.Avail)
             AddHit(tg, "inst:" + id, () => { Select(id); var m = ById(id); if (m != null) InstallRequested?.Invoke(m); }, "Установить в Mods (Enter)", Menu);
         else
             AddHit(tg, "tgl:" + id, () => { Select(id); var m = ById(id); if (m != null) ToggleRequested?.Invoke(m); },
-                (c.Mode == ListMode.Table ? stTip : "") + (c.On ? "Выключить (Пробел)" : "Включить (Пробел)"), Menu);
+                (c.Mode == ListMode.Table ? c.StTipPrefix : "") + (c.On ? "Выключить (Пробел)" : "Включить (Пробел)"), Menu);
         if (c.Mode != ListMode.Table) AddHit(O(c.Pill), "st:" + id, () => Select(id), c.St.Tip, Menu, false);
     }
 
@@ -1667,10 +1689,10 @@ internal sealed class ModList : Canvas
 
     /// Закреплённая шапка таблицы: заголовки колонок, щелчок — сортировка (стрелка у активной).
     /// Картинка шапки (как у строк): меняется только от ширины, наведения, нажатия и сортировки.
-    private Bitmap? _headBmp;
+    private DibSurface? _headDib;
     private string _headSig = "";
 
-    private void DrawTableHeader(Graphics g, int w, bool paint)
+    private void AddHeaderHits(int w)
     {
         int h = TopH;
         foreach (var col in Columns(w))
@@ -1680,21 +1702,24 @@ internal sealed class ModList : Canvas
             string dir = SortColumn == c2 ? (SortDesc ? " (по убыванию)" : " (по возрастанию)") : "";
             AddHit(cr, "col:" + c2, () => SortRequested?.Invoke(c2), col.Tip + "\nЩелчок — сортировать" + dir + "; ещё щелчок — обратный порядок, третий — как было");
         }
+    }
+
+    private void DrawTableHeader(Graphics g, int w, bool paint, bool buildHits)
+    {
+        if (buildHits) AddHeaderHits(w);
         if (!paint) return;
+        int h = TopH;
         if (!CacheEnabled) { PaintTableHeader(g, w); return; }
         static string Col(string? k) => k != null && k.StartsWith("col:", StringComparison.Ordinal) ? k : "";
         string sig = Width + "|" + w + "|" + h + "|" + DeviceDpi + "|" + Theme.Generation + "|" + Col(HoverKey) + "|" + Col(PressKey) + "|" + SortColumn + "|" + SortDesc;
-        if (_headBmp == null || _headSig != sig)
+        if (_headDib == null || _headSig != sig)
         {
-            _headBmp?.Dispose();
-            _headBmp = RenderDib(Width, h, hg => PaintTableHeader(hg, w));
+            DibSurface.Reuse(ref _headDib, Width, h, BackColor, hg => PaintTableHeader(hg, w), DibSurface.SharedDc);
             _headSig = sig;
         }
-        var im = g.InterpolationMode; var cm = g.CompositingMode;
-        g.InterpolationMode = InterpolationMode.NearestNeighbor;
-        g.CompositingMode = CompositingMode.SourceCopy;
-        g.DrawImage(_headBmp, new Rectangle(0, 0, _headBmp.Width, _headBmp.Height), 0, 0, _headBmp.Width, _headBmp.Height, GraphicsUnit.Pixel);
-        g.InterpolationMode = im; g.CompositingMode = cm;
+        if (_headDib == null) { PaintTableHeader(g, w); return; }
+        var dst = Rectangle.Intersect(new Rectangle(0, 0, _headDib.Width, _headDib.Height), _clip);
+        if (dst.Width > 0 && dst.Height > 0) _headDib.DrawTo(g, dst, dst.X, dst.Y);
     }
 
     private void PaintTableHeader(Graphics g, int w)
@@ -1815,6 +1840,7 @@ internal sealed class ModList : Canvas
     protected override void OnMouseDown(MouseEventArgs e)
     {
         if (!Focused) Focus();
+        EnsureHits();
         if (e.Button == MouseButtons.Left && OnBar(e.Location))
         {
             StopWheel();
@@ -1840,6 +1866,7 @@ internal sealed class ModList : Canvas
             if (_scroll != before) InvalidateRows();
             return;
         }
+        if (!_wheelActive) EnsureHits();
         bool hb = OnBar(e.Location);
         if (hb != _hoverBar) { _hoverBar = hb; Invalidate(new Rectangle(Width - BarW - Px(2), 0, BarW + Px(2), Height)); }
         base.OnMouseMove(e);
@@ -1847,12 +1874,14 @@ internal sealed class ModList : Canvas
 
     protected override void OnMouseUp(MouseEventArgs e)
     {
+        EnsureHits();
         if (_dragThumb) { _dragThumb = false; Capture = false; InvalidateRows(); return; }
         base.OnMouseUp(e);
     }
 
     protected override void OnMouseDoubleClick(MouseEventArgs e)
     {
+        EnsureHits();
         base.OnMouseDoubleClick(e);
         if (e.Button != MouseButtons.Left || OnBar(e.Location)) return;
         var k = HitAt(e.Location)?.Key;
@@ -1877,37 +1906,46 @@ internal sealed class ModList : Canvas
         ScrollBy(-e.Delta * WheelPx / 120);
     }
 
-    /// Прокрутить на dy пикселей: плавно (~150 мс, ease-out), в снимке окна — сразу.
+    /// Прокрутить на dy пикселей: плавно (~150 мс, ease-out, по VSync), в снимке окна — сразу.
     public void ScrollBy(int dy, bool smooth = true)
     {
-        int target = Math.Clamp((_wheel.Enabled ? _animTo : _scroll) + dy, 0, MaxScroll);
+        int target = Math.Clamp((_wheelActive ? _animTo : _scroll) + dy, 0, MaxScroll);
         if (!smooth || !Anim.Enabled || !IsHandleCreated)
         {
             StopWheel();
             if (target != _scroll) { _scroll = target; InvalidateRows(); Update(); UpdateHover(PointToClient(MousePosition)); }
             return;
         }
-        if (target == _scroll && !_wheel.Enabled) return;
+        if (target == _scroll && !_wheelActive) return;
         _animFrom = _scroll; _animTo = target; _animStart = Stopwatch.GetTimestamp();
-        if (!_wheel.Enabled) { _wheel.Start(); WheelStep(); }
+        if (!_wheelActive) { _wheelActive = true; FrameClock.Subscribe(this, _wheelStep); WheelStep(); }
     }
 
-    public bool Scrolling => _wheel.Enabled;
+    public bool Scrolling => _wheelActive;
 
-    private void StopWheel() { _wheel.Stop(); _animTo = _scroll; }
+    private void StopWheel()
+    {
+        if (_wheelActive) { _wheelActive = false; FrameClock.Unsubscribe(_wheelStep); }
+        _animTo = _scroll;
+    }
 
     private void WheelStep()
     {
         double t = Math.Clamp((Stopwatch.GetTimestamp() - _animStart) * 1000.0 / Stopwatch.Frequency / WheelMs, 0, 1);
         double k = 1 - Math.Pow(1 - t, 3);
         int pos = (int)Math.Round(_animFrom + (_animTo - _animFrom) * k);
-        if (t >= 1) { pos = _animTo; _wheel.Stop(); }
+        bool done = t >= 1;
+        if (done) pos = _animTo;
         pos = Math.Clamp(pos, 0, MaxScroll);
         if (pos != _scroll)
         {
             _scroll = pos;
             InvalidateRows();
-            Update();
+        }
+        if (done)
+        {
+            StopWheel();
+            EnsureHits();
             var p = PointToClient(MousePosition);
             if (ClientRectangle.Contains(p)) UpdateHover(p);
         }

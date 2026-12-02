@@ -2,10 +2,13 @@
 // полоса профилей, строка статуса, меню и диалоги в одном стиле.
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Text;
 using System.Linq;
+using System.Runtime.InteropServices;
+using System.Threading;
 using System.Windows.Forms;
 using SR2ModManager.Core;
 
@@ -14,6 +17,9 @@ namespace SR2ModManager.Launcher;
 /// Двойная буферизация + масштаб под DPI.
 internal class Surface : Control
 {
+    protected bool UseDibSurface;
+    private DibSurface? _surfDib;
+
     public Surface()
     {
         SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.ResizeRedraw | ControlStyles.SupportsTransparentBackColor, true);
@@ -26,8 +32,30 @@ internal class Surface : Control
     public float S => DeviceDpi / 96f;
     public int Px(float v) => (int)Math.Round(v * S);
 
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) { _surfDib?.Dispose(); _surfDib = null; }
+        base.Dispose(disposing);
+    }
+
     protected override void OnPaint(PaintEventArgs e)
     {
+        if (UseDibSurface && Width > 0 && Height > 0)
+        {
+            var dib = DibSurface.Reuse(ref _surfDib, Width, Height, BackColor, hg =>
+            {
+                hg.PixelOffsetMode = PixelOffsetMode.Half;
+                PaintBack(hg, ClientRectangle);
+                hg.SmoothingMode = SmoothingMode.AntiAlias;
+                Draw(hg);
+            }, DibSurface.SharedDc);
+            if (dib != null)
+            {
+                var dst = Rectangle.Intersect(e.ClipRectangle, ClientRectangle);
+                if (dst.Width > 0 && dst.Height > 0) dib.DrawTo(e.Graphics, dst, dst.X, dst.Y);
+                return;
+            }
+        }
         var g = e.Graphics;
         g.PixelOffsetMode = PixelOffsetMode.Half;
         PaintBack(g, e.ClipRectangle);
@@ -41,8 +69,7 @@ internal class Surface : Control
     {
         var r = Rectangle.Intersect(clip, ClientRectangle);
         if (r.Width <= 0 || r.Height <= 0) return;
-        using var b = new SolidBrush(BackColor);
-        g.FillRectangle(b, r);
+        g.FillRectangle(Theme.Brush(BackColor), r);
     }
 
     protected virtual void Draw(Graphics g) { }
@@ -323,12 +350,108 @@ internal sealed class Tween
     public void Snap(float v) { _from = _to = v; _ms = 0; }
 }
 
-/// Один таймер на все анимации: пока что-то едет, перерисовывает свои элементы (~60 кадров/с).
+/// Один VSync-синхронизированный цикл кадров (DwmFlush) на все анимации: 0% CPU в покое, ~180 Гц на 180 Гц мониторе.
+internal static class FrameClock
+{
+    [DllImport("dwmapi.dll")] private static extern int DwmFlush();
+    [DllImport("winmm.dll")] private static extern uint timeBeginPeriod(uint uPeriod);
+    [DllImport("winmm.dll")] private static extern uint timeEndPeriod(uint uPeriod);
+
+    private static readonly object Gate = new();
+    private static readonly AutoResetEvent Wake = new(false);
+    private static readonly List<(Control Anchor, Action Tick)> Subs = new();
+    private static Thread? _thread;
+    private static int _pending;
+
+    public static void Subscribe(Control anchor, Action tick)
+    {
+        if (anchor.IsDisposed) return;
+        lock (Gate)
+        {
+            for (int i = 0; i < Subs.Count; i++)
+                if (ReferenceEquals(Subs[i].Tick, tick)) { Subs[i] = (anchor, tick); EnsureThread(); Wake.Set(); return; }
+            Subs.Add((anchor, tick));
+            EnsureThread();
+            Wake.Set();
+        }
+    }
+
+    public static void Unsubscribe(Action tick)
+    {
+        lock (Gate)
+        {
+            for (int i = Subs.Count - 1; i >= 0; i--)
+                if (ReferenceEquals(Subs[i].Tick, tick)) Subs.RemoveAt(i);
+        }
+    }
+
+    private static void EnsureThread()
+    {
+        if (_thread != null) return;
+        _thread = new Thread(Loop) { IsBackground = true, Name = "FrameClock", Priority = ThreadPriority.AboveNormal };
+        _thread.Start();
+    }
+
+    private static void Loop()
+    {
+        bool period = false;
+        while (true)
+        {
+            bool empty;
+            lock (Gate) empty = Subs.Count == 0;
+            if (empty)
+            {
+                if (period) { try { timeEndPeriod(1); } catch { } period = false; }
+                Wake.WaitOne();
+                continue;
+            }
+            if (!period) { try { timeBeginPeriod(1); } catch { } period = true; }
+
+            long t0 = Stopwatch.GetTimestamp();
+            int hr = -1;
+            try { hr = DwmFlush(); } catch { }
+            double ms = (Stopwatch.GetTimestamp() - t0) * 1000.0 / Stopwatch.Frequency;
+            if (hr != 0 || ms < 1.5) Thread.Sleep(4);
+
+            Control? anchor = null;
+            lock (Gate)
+            {
+                for (int i = Subs.Count - 1; i >= 0; i--)
+                    if (Subs[i].Anchor.IsDisposed) Subs.RemoveAt(i);
+                foreach (var s in Subs)
+                    if (!s.Anchor.IsDisposed && s.Anchor.IsHandleCreated) { anchor = s.Anchor; break; }
+            }
+            if (anchor == null) { Thread.Sleep(5); continue; }
+            if (Interlocked.CompareExchange(ref _pending, 1, 0) == 0)
+            {
+                try { anchor.BeginInvoke(Dispatch); }
+                catch { Volatile.Write(ref _pending, 0); }
+            }
+        }
+    }
+
+    private static void Dispatch()
+    {
+        try
+        {
+            (Control Anchor, Action Tick)[] snap;
+            lock (Gate) snap = Subs.ToArray();
+            foreach (var (anchor, tick) in snap)
+            {
+                if (anchor.IsDisposed) continue;
+                try { tick(); } catch { }
+            }
+        }
+        finally { Volatile.Write(ref _pending, 0); }
+    }
+}
+
+/// Один таймер на все анимации: пока что-то едет, перерисовывает свои элементы по VSync.
 internal static class Anim
 {
     public static bool Enabled = true;
     /// Время в миллисекундах с точностью таймера высокого разрешения (TickCount шагает по ~16 мс — анимации «ступенькой»).
-    public static double Now => System.Diagnostics.Stopwatch.GetTimestamp() * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+    public static double Now => Stopwatch.GetTimestamp() * 1000.0 / Stopwatch.Frequency;
 
     /// Окно плавно проявляется (из трея, при открытии). В снимке и без анимаций — сразу.
     public static void FadeIn(Form f, int ms = 170)
@@ -336,18 +459,19 @@ internal static class Anim
         if (!Enabled || f.IsDisposed) return;
         double t0 = Now;
         try { f.Opacity = 0.01; } catch { return; }
-        var t = new System.Windows.Forms.Timer { Interval = 10 };
-        t.Tick += (_, _) =>
+        Action? step = null;
+        step = () =>
         {
+            if (f.IsDisposed) { FrameClock.Unsubscribe(step!); return; }
             double k = Math.Clamp((Now - t0) / ms, 0, 1);
-            if (f.IsDisposed) { t.Dispose(); return; }
-            if (k >= 1) { t.Dispose(); try { f.Opacity = 1; } catch { } return; }
-            try { f.Opacity = 1 - Math.Pow(1 - k, 2); } catch { t.Dispose(); }
+            if (k >= 1) { FrameClock.Unsubscribe(step!); try { f.Opacity = 1; } catch { } return; }
+            try { f.Opacity = 1 - Math.Pow(1 - k, 2); } catch { FrameClock.Unsubscribe(step!); }
         };
-        t.Start();
+        FrameClock.Subscribe(f, step);
     }
+
     private static readonly Dictionary<Control, long> Until = new();
-    private static System.Windows.Forms.Timer? _timer;
+    private static readonly Action TickAction = Tick;
 
     public static void Watch(Control? c, int ms)
     {
@@ -356,8 +480,7 @@ internal static class Anim
         if (!Enabled) return;
         long end = Environment.TickCount64 + ms + 30;
         Until[c] = Until.TryGetValue(c, out var u) ? Math.Max(u, end) : end;
-        if (_timer == null) { _timer = new System.Windows.Forms.Timer { Interval = 15 }; _timer.Tick += (_, _) => Tick(); }
-        if (!_timer.Enabled) _timer.Start();
+        FrameClock.Subscribe(c, TickAction);
     }
 
     private static void Tick()
@@ -368,7 +491,7 @@ internal static class Anim
             if (!kv.Key.IsDisposed) kv.Key.Invalidate();
             if (kv.Key.IsDisposed || now > kv.Value) Until.Remove(kv.Key);
         }
-        if (Until.Count == 0) _timer?.Stop();
+        if (Until.Count == 0) FrameClock.Unsubscribe(TickAction);
     }
 }
 
@@ -379,21 +502,23 @@ internal sealed class SmoothScroll
     private readonly Control _owner;
     private readonly Func<int> _get, _max;
     private readonly Action<int> _set;
-    private readonly System.Windows.Forms.Timer _t = new() { Interval = 10 };
+    private readonly Action? _onStop;
+    private readonly Action _stepAction;
+    private bool _running;
     private int _from, _to;
     private double _start;
     public int Ms = 160;
 
-    public SmoothScroll(Control owner, Func<int> get, Action<int> set, Func<int> max)
+    public SmoothScroll(Control owner, Func<int> get, Action<int> set, Func<int> max, Action? onStop = null)
     {
-        _owner = owner; _get = get; _set = set; _max = max;
-        _t.Tick += (_, _) => Step();
-        owner.Disposed += (_, _) => _t.Dispose();
+        _owner = owner; _get = get; _set = set; _max = max; _onStop = onStop;
+        _stepAction = Step;
+        owner.Disposed += (_, _) => Stop();
     }
 
-    public bool Running => _t.Enabled;
+    public bool Running => _running;
     /// Куда едем (во время анимации) или где стоим.
-    public int Target => _t.Enabled ? _to : _get();
+    public int Target => _running ? _to : _get();
 
     public void By(int dy) => To(Target + dy);
 
@@ -406,24 +531,31 @@ internal sealed class SmoothScroll
             if (target != _get()) _set(target);
             return;
         }
-        if (target == _get() && !_t.Enabled) return;
+        if (target == _get() && !_running) return;
         _from = _get(); _to = target; _start = Anim.Now;
-        if (!_t.Enabled) _t.Start();
+        if (!_running) { _running = true; FrameClock.Subscribe(_owner, _stepAction); }
         Step();
     }
 
     /// Остановить анимацию там, где она сейчас (перетаскивание ползунка, переход к другому содержимому).
-    public void Stop() { _t.Stop(); }
+    public void Stop()
+    {
+        if (!_running) return;
+        _running = false;
+        FrameClock.Unsubscribe(_stepAction);
+    }
 
     private void Step()
     {
-        if (_owner.IsDisposed) { _t.Stop(); return; }
+        if (_owner.IsDisposed) { Stop(); return; }
         double k = Math.Clamp((Anim.Now - _start) / Ms, 0, 1);
         int pos = (int)Math.Round(_from + (_to - _from) * (1 - Math.Pow(1 - k, 3)));
-        if (k >= 1) { pos = _to; _t.Stop(); }
+        bool done = k >= 1;
+        if (done) pos = _to;
         pos = Math.Clamp(pos, 0, Math.Max(0, _max()));
         if (pos != _get()) _set(pos);
-        else if (k < 1 && pos == _to) _t.Stop();
+        else if (!done && pos == _to) done = true;
+        if (done) { Stop(); _onStop?.Invoke(); }
     }
 }
 
@@ -458,7 +590,7 @@ internal sealed class Segmented : Canvas
     public bool Selector { get => _selector; set { if (_selector == value) return; _selector = value; _x.Snap(-1f); Invalidate(); } }
     private bool _selector;
 
-    public Segmented() { Height = Px(34); }
+    public Segmented() { Height = Px(34); UseDibSurface = true; }
 
     private int TabGap => _selector ? Px(2) : Px(6);
     private int SelBadgeW(string b) => Math.Max(Px(18), Theme.Measure(b, Theme.SmallBold).Width + Px(10));
@@ -937,6 +1069,7 @@ internal sealed class PaintBox : Canvas
 {
     public Action<Graphics, PaintBox>? Painter;
     public int Repaints;   // для замеров
+    public PaintBox() { UseDibSurface = true; }
     protected override void Draw(Graphics g) { Repaints++; Painter?.Invoke(g, this); }
     public void Zone(Rectangle r, string key, Action? click, string? tip = null, Action<Point>? right = null, bool hand = true) => AddHit(r, key, click, tip, right, hand);
     public new bool Hot(string key) => IsHover(key);
@@ -954,7 +1087,7 @@ internal sealed class SplitPlay : Canvas
     public event Action? Play;
     public event Action? MenuRequested;
 
-    public SplitPlay() { Height = Px(32); Font = Theme.ButtonFont; }
+    public SplitPlay() { Height = Px(32); Font = Theme.ButtonFont; UseDibSurface = true; }
 
     private int ArrowW => Px(28);
 
@@ -1021,7 +1154,7 @@ internal sealed class StatusLine : Canvas
 
     private readonly Tween _appear = new(1f);   // новый текст проявляется и чуть подъезжает слева
 
-    public StatusLine() { Height = Px(40); SmoothHover = true; }
+    public StatusLine() { Height = Px(40); SmoothHover = true; UseDibSurface = true; }
 
     public int Repaints;   // сколько раз строка реально перерисовывалась (для замеров)
 

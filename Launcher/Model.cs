@@ -36,12 +36,80 @@ internal sealed class Model
     public bool CompatBusy;
     public string CompatKey = "";      // для каких включённых модов посчитан отчёт
 
+    public int StateVersion { get; private set; }
+
+    private List<ModEntry>? _indexedMods, _indexedAvail;
+    private int _indexedModsCount = -1, _indexedAvailCount = -1;
+    private readonly Dictionary<string, ModEntry> _byId = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, ModEntry> _availById = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, List<ModEntry>> _usersOf = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly List<ModEntry> EmptyMods = new();
+
+    private readonly Dictionary<string, List<CompatIssue>> _compatBadgesCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, CompatLevel> _compatWorstCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, List<(string Badge, string Text, Tone Tone)>> _problemDetailsCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, List<(string Text, Tone Tone)>> _baseProblemsCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, List<(string Text, Tone Tone)>> _problemsCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, bool> _hasProblemCache = new(StringComparer.OrdinalIgnoreCase);
+
     public Model(ModStore store) { Store = store; }
+
+    private void EnsureIndex()
+    {
+        if (ReferenceEquals(_indexedMods, Mods) && _indexedModsCount == Mods.Count
+            && ReferenceEquals(_indexedAvail, Available) && _indexedAvailCount == Available.Count)
+            return;
+        _indexedMods = Mods;
+        _indexedModsCount = Mods.Count;
+        _indexedAvail = Available;
+        _indexedAvailCount = Available.Count;
+        _byId.Clear();
+        _usersOf.Clear();
+        foreach (var m in Mods)
+        {
+            _byId.TryAdd(m.Id, m);
+            foreach (var d in m.DependsOn)
+            {
+                if (!_usersOf.TryGetValue(d, out var u)) _usersOf[d] = u = new List<ModEntry>();
+                u.Add(m);
+            }
+        }
+        _availById.Clear();
+        foreach (var a in Available) _availById.TryAdd(a.Id, a);
+    }
+
+    public void InvalidateDerived()
+    {
+        StateVersion++;
+        _compatBadgesCache.Clear();
+        _compatWorstCache.Clear();
+        _problemDetailsCache.Clear();
+        _baseProblemsCache.Clear();
+        _problemsCache.Clear();
+        _hasProblemCache.Clear();
+    }
 
     public List<CompatIssue> CompatFor(ModEntry m) => Compat == null || m.Available ? CompatReport.None : Compat.For(m.Id);
     /// Предупреждения и ошибки совместимости — метки на карточке (сведения — только в подробностях).
-    public List<CompatIssue> CompatBadges(ModEntry m) => CompatFor(m).Where(i => i.Level >= CompatLevel.Warning).ToList();
-    public CompatLevel CompatWorst(ModEntry m) { var l = CompatFor(m); return l.Count == 0 ? CompatLevel.Ok : l.Max(i => i.Level); }
+    public List<CompatIssue> CompatBadges(ModEntry m)
+    {
+        if (m.Available || Compat == null) return CompatReport.None;
+        if (_compatBadgesCache.TryGetValue(m.Id, out var c)) return c;
+        var src = CompatFor(m);
+        if (src.Count == 0) return _compatBadgesCache[m.Id] = CompatReport.None;
+        var res = new List<CompatIssue>();
+        foreach (var i in src) if (i.Level >= CompatLevel.Warning) res.Add(i);
+        return _compatBadgesCache[m.Id] = res;
+    }
+    public CompatLevel CompatWorst(ModEntry m)
+    {
+        if (m.Available || Compat == null) return CompatLevel.Ok;
+        if (_compatWorstCache.TryGetValue(m.Id, out var c)) return c;
+        var l = CompatFor(m);
+        var w = CompatLevel.Ok;
+        foreach (var i in l) if (i.Level > w) w = i.Level;
+        return _compatWorstCache[m.Id] = w;
+    }
     /// Зависимость — не мод, а библиотека, которая уже есть (UserLibs, MelonLoader, сборки игры).
     public bool IsKnownLib(string name) => Env != null && Env.Known.ContainsKey(name);
 
@@ -49,9 +117,9 @@ internal sealed class Model
     public bool IsChanged(ModEntry m) => On(m.Id) != m.Enabled;
     public int ChangeCount => Mods.Count(IsChanged);
     public int OnCount => Mods.Count(m => On(m.Id));
-    public ModEntry? Find(string? id) => id == null ? null : Mods.FirstOrDefault(m => m.Id.Equals(id, StringComparison.OrdinalIgnoreCase));
+    public ModEntry? Find(string? id) { if (id == null) return null; EnsureIndex(); return _byId.TryGetValue(id, out var m) ? m : null; }
     /// Установленный или доступный (из каталога) мод.
-    public ModEntry? FindAny(string? id) => id == null ? null : Find(id) ?? Available.FirstOrDefault(m => m.Id.Equals(id, StringComparison.OrdinalIgnoreCase));
+    public ModEntry? FindAny(string? id) { if (id == null) return null; EnsureIndex(); return _byId.TryGetValue(id, out var m) ? m : (_availById.TryGetValue(id, out var a) ? a : null); }
     public UpdateInfo? UpdateFor(ModEntry m) => !m.Available && Updates.TryGetValue(m.Id, out var u) ? u : null;
     public bool HasUpdate(ModEntry m) => UpdateFor(m) != null;
 
@@ -69,12 +137,13 @@ internal sealed class Model
                 try { u = OnlineUpdate(m); } catch { }
                 if (u != null) Updates[m.Id] = u;
             }
+        InvalidateDerived();
     }
 
     /// Новая версия мода в интернете (окно «Моды из интернета» подставляет сюда свой поиск).
     public Func<ModEntry, UpdateInfo?>? OnlineUpdate;
     public string NameOf(string id) => Find(id)?.DisplayName ?? id;
-    public List<ModEntry> UsersOf(ModEntry m) => Mods.Where(x => x.DependsOn.Contains(m.Id, StringComparer.OrdinalIgnoreCase)).ToList();
+    public List<ModEntry> UsersOf(ModEntry m) { EnsureIndex(); return _usersOf.TryGetValue(m.Id, out var u) ? u : EmptyMods; }
     public ModLogStats? LogFor(ModEntry m) => Log?.For(m.Id);
 
     public Dictionary<string, bool> CurrentOnDisk() => MapUtil.ToMap(Mods, m => m.Id, m => m.Enabled);
@@ -82,19 +151,33 @@ internal sealed class Model
     /// Короткие метки проблем мода, включая совместимость (пустой список — всё хорошо).
     public List<(string Text, Tone Tone)> Problems(ModEntry m)
     {
-        var p = BaseProblems(m);
-        foreach (var i in CompatBadges(m)) p.Add((i.Badge, i.Level == CompatLevel.Error ? Tone.Error : Tone.Warn));
-        return p;
+        if (m.Available) return new List<(string Text, Tone Tone)>();
+        if (_problemsCache.TryGetValue(m.Id, out var c)) return c;
+        var bp = BaseProblems(m);
+        var cb = CompatBadges(m);
+        var p = new List<(string Text, Tone Tone)>(bp.Count + cb.Count);
+        p.AddRange(bp);
+        foreach (var i in cb) p.Add((i.Badge, i.Level == CompatLevel.Error ? Tone.Error : Tone.Warn));
+        return _problemsCache[m.Id] = p;
     }
 
     /// Проблемы без совместимости: не читается, зависимости, конфликты, копии, ошибки в журнале.
-    public List<(string Text, Tone Tone)> BaseProblems(ModEntry m) => ProblemDetails(m).Select(p => (p.Badge, p.Tone)).ToList();
+    public List<(string Text, Tone Tone)> BaseProblems(ModEntry m)
+    {
+        if (m.Available) return new List<(string Text, Tone Tone)>();
+        if (_baseProblemsCache.TryGetValue(m.Id, out var c)) return c;
+        var pd = ProblemDetails(m);
+        var res = new List<(string Text, Tone Tone)>(pd.Count);
+        foreach (var p in pd) res.Add((p.Badge, p.Tone));
+        return _baseProblemsCache[m.Id] = res;
+    }
 
     /// То же с пояснением — для вкладки «Проблемы»: короткая метка (как на карточке), что не так и что сделать.
     public List<(string Badge, string Text, Tone Tone)> ProblemDetails(ModEntry m)
     {
+        if (m.Available) return new List<(string, string, Tone)>();
+        if (_problemDetailsCache.TryGetValue(m.Id, out var cached)) return cached;
         var p = new List<(string, string, Tone)>();
-        if (m.Available) return p;
         if (!m.Readable) p.Add(("не читается как мод", "Файл не удалось прочитать как .NET-сборку — скорее всего, это не мод MelonLoader.", Tone.Error));
         if (On(m.Id))
             foreach (var d in m.DependsOn)
@@ -119,7 +202,7 @@ internal sealed class Model
         if (ls != null && ls.Errors > 0)
             p.Add((ls.Errors + " " + Theme.Plural(ls.Errors, "ошибка", "ошибки", "ошибок") + " в логе",
                 "В журнале прошлого запуска " + Theme.Count(ls.Errors, "ошибка", "ошибки", "ошибок") + (ls.LastError.Length > 0 ? ", последняя: " + OneLine(ls.LastError) : "") + " — см. вкладку «Журнал игры».", Tone.Error));
-        return p;
+        return _problemDetailsCache[m.Id] = p;
     }
 
     private static string OneLine(string s)
@@ -128,7 +211,12 @@ internal sealed class Model
         return s.Length > 160 ? s.Substring(0, 160) + "…" : s;
     }
 
-    public bool HasProblem(ModEntry m) => Problems(m).Count > 0;
+    public bool HasProblem(ModEntry m)
+    {
+        if (m.Available) return false;
+        if (_hasProblemCache.TryGetValue(m.Id, out var c)) return c;
+        return _hasProblemCache[m.Id] = Problems(m).Count > 0;
+    }
 
     /// Статус мода для капсулы справа.
     public (string Text, Color Bg, Color Fg, string Tip) Status(ModEntry m)

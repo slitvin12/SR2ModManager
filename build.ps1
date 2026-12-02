@@ -98,7 +98,7 @@ if ($refsOk) {
     Write-Host '[build] плагин пропущен: нужны сборки MelonLoader из папки игры (установите MelonLoader 0.6+ и один раз запустите игру)' -ForegroundColor Yellow
 }
 Write-Host '[build] лаунчер SR2ModLauncher.exe' -ForegroundColor Cyan
-Run (@('publish', "$PSScriptRoot\Launcher\SR2ModLauncher.csproj", '-r', 'win-x64', '--self-contained', 'false', '-p:PublishSingleFile=true', '-o', "$stage\launcher") + $common)
+Run (@('publish', "$PSScriptRoot\Launcher\SR2ModLauncher.csproj", '-r', 'win-x64', '--self-contained', 'false', '-p:PublishSingleFile=true', '-p:PublishReadyToRun=true', '-o', "$stage\launcher") + $common)
 
 if ($Test) {
     Write-Host '[test] тесты (на временных копиях, папка игры не меняется)' -ForegroundColor Cyan
@@ -115,7 +115,7 @@ if ($Package) {
     if (-not $refsOk) { throw 'Для установщика нужен плагин, а для него — папка игры с MelonLoader 0.6+: укажите -GameDir' }
     Write-Host '[package] лаунчер со встроенной средой .NET' -ForegroundColor Cyan
     Run (@('publish', "$PSScriptRoot\Launcher\SR2ModLauncher.csproj", '-r', 'win-x64', '--self-contained', 'true', '-p:PublishSingleFile=true',
-           '-p:EnableCompressionInSingleFile=true', '-p:IncludeNativeLibrariesForSelfExtract=true', '-p:IntermediateOutputPath=obj\sc\', '-p:OutputPath=bin\sc\',
+           '-p:PublishReadyToRun=true', '-p:EnableCompressionInSingleFile=true', '-p:IncludeNativeLibrariesForSelfExtract=true', '-p:IntermediateOutputPath=obj\sc\', '-p:OutputPath=bin\sc\',
            '-o', "$stage\launcher-sc") + $common)
     $pkg = Join-Path $stage 'package'
     New-Item -ItemType Directory -Force $pkg | Out-Null

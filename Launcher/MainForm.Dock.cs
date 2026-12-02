@@ -340,17 +340,29 @@ internal sealed partial class MainForm
         _dock.Note = note;
         _dock.NoteShort = noteShort;
         _dock.NoteTip = noteTip;
-        if (sig != _dockToolsSig) { _dockToolsSig = sig; _dock.Invalidate(); }
+        if (sig != _dockToolsSig) { _dockToolsSig = sig; _dock.InvalidateBar(); }
     }
 
     private string _dockToolsSig = "";
 
-    /// После изменения данных: счётчики на вкладках — всегда, строки — у видимой вкладки.
+    /// После изменения данных: счётчики на вкладках — всегда, строки — только у видимой вкладки.
     private void RefreshDock()
     {
-        var probs = BuildProblemRows(out int errors);
-        int pc = probs.Count(r => !r.Header);
-        var hooks = BuildHookRows(out int shared, out bool risky, out int targets);
+        bool showProblems = !_dock.Collapsed && _dock.Active == DockTab.Problems;
+        bool showHooks = !_dock.Collapsed && _dock.Active == DockTab.Hooks;
+        List<RowsView.Row>? probs = null, hooks = null;
+        int pc, errors, shared = 0, targets = 0;
+        bool risky = false;
+        if (showProblems)
+        {
+            probs = BuildProblemRows(out errors);
+            pc = probs.Count(r => !r.Header);
+        }
+        else CountProblems(out pc, out errors);
+
+        if (showHooks) hooks = BuildHookRows(out shared, out risky, out targets);
+        else if (!Flat) CountHooks(out shared, out risky, out targets);
+
         SetBadge(DockTab.Problems, pc, errors > 0 ? Tone.Error : Tone.Warn);
         // «Компактный», как в макете: у вкладки хуков счётчика нет — конфликты и так видны в «Проблемах» и в таблице
         if (Flat) SetBadge(DockTab.Hooks, 0, Tone.Neutral);
@@ -359,12 +371,12 @@ internal sealed partial class MainForm
         SetBadge(DockTab.Logs, _logErrors, Tone.Error);
         SetBadge(DockTab.Changes, _m.ChangeCount, Tone.Neutral);
         string bs = string.Join("|", _dock.Tabs.Select(t => t.Badge + "#" + (int)t.Tone));
-        if (bs != _dockBadgeSig) { _dockBadgeSig = bs; _dock.Invalidate(); }
+        if (bs != _dockBadgeSig) { _dockBadgeSig = bs; _dock.InvalidateBar(); }
         if (_dock.Collapsed) return;
         switch (_dock.Active)
         {
-            case DockTab.Problems: SetRowsIfChanged(_problems, probs, ref _problemsSig, false); SyncProblemsEmpty(); break;
-            case DockTab.Hooks: SetRowsIfChanged(_hooks, hooks, ref _hooksSig, false); break;
+            case DockTab.Problems: SetRowsIfChanged(_problems, probs!, ref _problemsSig, false); SyncProblemsEmpty(); break;
+            case DockTab.Hooks: SetRowsIfChanged(_hooks, hooks!, ref _hooksSig, false); break;
             case DockTab.Logs: RefreshDockPage(DockTab.Logs); break;
             case DockTab.Changes: SetRowsIfChanged(_changes, BuildChangeRows(), ref _changesSig, false); SyncDockTools(); break;
         }
@@ -498,6 +510,83 @@ internal sealed partial class MainForm
         }
         if (menu.Items.Count == 0) { menu.Dispose(); return; }
         menu.Show(Cursor.Position);
+    }
+
+    private void CountProblems(out int count, out int errors)
+    {
+        int cnt = 0, err = 0;
+        if (_m.Env != null)
+            foreach (var i in _m.Env.Issues)
+                if (i.Level >= CompatLevel.Warning) { cnt++; if (i.Level == CompatLevel.Error) err++; }
+        HashSet<string>? pairs = null;
+        foreach (var m in _m.Mods)
+        {
+            foreach (var (_, _, tone) in _m.ProblemDetails(m)) { cnt++; if (tone == Tone.Error) err++; }
+            foreach (var i in _m.CompatBadges(m))
+            {
+                if (i.Code == "hook-conflict")
+                {
+                    bool paired = false;
+                    foreach (var oid in i.Related)
+                    {
+                        var o = _m.Find(oid);
+                        if (o == null || !HooksClash(m, o)) continue;
+                        paired = true;
+                        var (a, b) = string.Compare(m.Id, o.Id, StringComparison.OrdinalIgnoreCase) <= 0 ? (m, o) : (o, m);
+                        pairs ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        if (pairs.Add(a.Id + "|" + b.Id)) cnt++;
+                    }
+                    if (paired) continue;
+                }
+                cnt++;
+                if (i.Level == CompatLevel.Error) err++;
+            }
+            var ls = _m.LogFor(m);
+            if (ls != null && ls.Errors == 0 && ls.Warnings > 0) cnt++;
+        }
+        count = cnt;
+        errors = err;
+    }
+
+    private void CountHooks(out int shared, out bool risky, out int targets)
+    {
+        shared = 0; risky = false; targets = 0;
+        var groups = new Dictionary<string, List<(ModEntry M, HookTarget H)>>(StringComparer.Ordinal);
+        foreach (var m in _m.Mods)
+        {
+            if (!_m.On(m.Id)) continue;
+            var mf = ManifestOf(m);
+            if (mf == null) continue;
+            foreach (var h in mf.Hooks)
+            {
+                if (h.Dynamic) continue;
+                if (!groups.TryGetValue(h.Key, out var l)) groups[h.Key] = l = new List<(ModEntry, HookTarget)>();
+                l.Add((m, h));
+            }
+        }
+        targets = groups.Count;
+        bool Vouch(ModEntry a, ModEntry b) => CompatChecker.Vouched(a, ManifestOf(a), b, ManifestOf(b));
+        foreach (var kv in groups)
+        {
+            var g = kv.Value;
+            if (g.Count < 2) continue;
+            var firstId = g[0].M.Id;
+            bool multi = false;
+            for (int i = 1; i < g.Count; i++)
+                if (!g[i].M.Id.Equals(firstId, StringComparison.OrdinalIgnoreCase)) { multi = true; break; }
+            if (!multi) continue;
+            shared++;
+            if (!risky)
+            {
+                for (int i = 0; i < g.Count && !risky; i++)
+                {
+                    if (!CompatChecker.HardHook(ManifestOf(g[i].M), g[i].H)) continue;
+                    for (int j = 0; j < g.Count; j++)
+                        if (!g[j].M.Id.Equals(g[i].M.Id, StringComparison.OrdinalIgnoreCase) && !Vouch(g[i].M, g[j].M))
+                        { risky = true; break; }
+                }
+            }
+        }
     }
 
     private List<RowsView.Row> BuildProblemRows(out int errors)

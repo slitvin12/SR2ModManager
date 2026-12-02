@@ -32,7 +32,7 @@ internal sealed class IconCache : IDisposable
     }
 
     private readonly Dictionary<string, Entry> _map = new(StringComparer.OrdinalIgnoreCase);
-    private readonly SemaphoreSlim _gate = new(2, 2);
+    private readonly SemaphoreSlim _gate = new(Math.Clamp(Environment.ProcessorCount / 2, 2, 4), Math.Clamp(Environment.ProcessorCount / 2, 2, 4));
     private readonly Control _owner;
     private readonly ModStore _store;
     private long _clock, _serial;

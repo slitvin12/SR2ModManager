@@ -8,11 +8,12 @@
     <RollForward>LatestMajor</RollForward>
     <AssemblyName>SR2ModLauncher</AssemblyName>
     <RootNamespace>SR2ModManager.Launcher</RootNamespace>
-    <Version>1.2.0</Version>
+    <Version>1.2.1</Version>
     <Product>SR2 Mod Manager</Product>
     <Description>Лаунчер модов Slime Rancher 2</Description>
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
     <ApplicationIcon Condition="Exists('app.ico')">app.ico</ApplicationIcon>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="..\Shared\ModCore.cs" Link="ModCore.cs" />

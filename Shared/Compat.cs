@@ -6,6 +6,7 @@
 // библиотеки (UserLibs), MelonPreferences.cfg. Итог — понятные метки и объяснения для карточек и проверка перед «Играть».
 #nullable enable
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Collections.Immutable;
 using System.Diagnostics;
@@ -21,6 +22,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
+using System.Threading.Tasks;
 using IOPath = System.IO.Path;
 
 namespace SR2ModManager.Core;
@@ -136,6 +138,8 @@ public static class ManifestReader
     private static readonly Dictionary<string, (long Len, long Ticks, ModManifest M)> Cache = new(StringComparer.OrdinalIgnoreCase);
     private static readonly Dictionary<string, (long Len, long Ticks, Version? V)> Versions = new(StringComparer.OrdinalIgnoreCase);
     private static readonly object Gate = new();
+    private static string? _diskCacheDir;
+    private static bool _diskDirty;
 
     public static ModManifest Read(string path)
     {
@@ -157,8 +161,225 @@ public static class ManifestReader
         {
             if (Cache.Count > 1000) Cache.Clear();
             Cache[fi.FullName] = (len, ticks, m);
+            _diskDirty = true;
         }
         return m;
+    }
+
+    private sealed class DiskFile
+    {
+        public int Version { get; set; } = 2;
+        public List<DiskEntry> Entries { get; set; } = new();
+        public List<DiskVer> Versions { get; set; } = new();
+    }
+
+    private sealed class DiskVer
+    {
+        public string Path { get; set; } = "";
+        public long Len { get; set; }
+        public long Ticks { get; set; }
+        public string? Ver { get; set; }
+    }
+
+    private sealed class DiskEntry
+    {
+        public string Path { get; set; } = "";
+        public long Len { get; set; }
+        public long Ticks { get; set; }
+        public bool Readable { get; set; }
+        public string Error { get; set; } = "";
+        public string AssemblyName { get; set; } = "";
+        public string? AssemblyVersion { get; set; }
+        public bool IsMelon { get; set; }
+        public bool IsExpansion { get; set; }
+        public string MinStarlight { get; set; } = "";
+        public List<string> CompatibleWith { get; set; } = new();
+        public bool CooperativeHooks { get; set; }
+        public bool LegacyInfo { get; set; }
+        public string MelonKind { get; set; } = "";
+        public string MelonName { get; set; } = "";
+        public string MelonVersion { get; set; } = "";
+        public string MelonAuthor { get; set; } = "";
+        public string TargetFramework { get; set; } = "";
+        public string? LoaderRef { get; set; }
+        public string RequiredLoader { get; set; } = "";
+        public bool RequiredIsMinimum { get; set; }
+        public List<string> GameVersions { get; set; } = new();
+        public List<string[]> Games { get; set; } = new();
+        public int Domain { get; set; } = -1;
+        public List<int> Platforms { get; set; } = new();
+        public List<string> Processes { get; set; } = new();
+        public List<string> Additional { get; set; } = new();
+        public List<string> Optional { get; set; } = new();
+        public List<string> Incompatible { get; set; } = new();
+        public int Priority { get; set; }
+        public Dictionary<string, string> References { get; set; } = new();
+        public bool UsesHarmony { get; set; }
+        public bool UsesUnhollower { get; set; }
+        public bool UsesIl2CppInterop { get; set; }
+        public bool UsesPreferences { get; set; }
+        public bool ManualPatching { get; set; }
+        public bool DontPatchAll { get; set; }
+        public List<DiskHook> Hooks { get; set; } = new();
+    }
+
+    private sealed class DiskHook
+    {
+        public string Type { get; set; } = "";
+        public string Method { get; set; } = "";
+        public string Kind { get; set; } = "";
+        public bool SkipsOriginal { get; set; }
+        public string PatchClass { get; set; } = "";
+        public bool Manual { get; set; }
+    }
+
+    private static ModManifest FromDisk(DiskEntry e)
+    {
+        var m = new ModManifest
+        {
+            Path = e.Path,
+            Readable = e.Readable,
+            Error = e.Error,
+            AssemblyName = e.AssemblyName,
+            AssemblyVersion = e.AssemblyVersion != null && Version.TryParse(e.AssemblyVersion, out var av) ? av : null,
+            IsMelon = e.IsMelon,
+            IsExpansion = e.IsExpansion,
+            MinStarlight = e.MinStarlight,
+            CompatibleWith = e.CompatibleWith ?? new(),
+            CooperativeHooks = e.CooperativeHooks,
+            LegacyInfo = e.LegacyInfo,
+            MelonKind = e.MelonKind,
+            MelonName = e.MelonName,
+            MelonVersion = e.MelonVersion,
+            MelonAuthor = e.MelonAuthor,
+            TargetFramework = e.TargetFramework,
+            LoaderRef = e.LoaderRef != null && Version.TryParse(e.LoaderRef, out var lr) ? lr : null,
+            RequiredLoader = e.RequiredLoader,
+            RequiredIsMinimum = e.RequiredIsMinimum,
+            GameVersions = e.GameVersions ?? new(),
+            Games = (e.Games ?? new()).Where(g => g.Length >= 2).Select(g => (g[0], g[1])).ToList(),
+            Domain = e.Domain,
+            Platforms = e.Platforms ?? new(),
+            Processes = e.Processes ?? new(),
+            Additional = e.Additional ?? new(),
+            Optional = e.Optional ?? new(),
+            Incompatible = e.Incompatible ?? new(),
+            Priority = e.Priority,
+            UsesHarmony = e.UsesHarmony,
+            UsesUnhollower = e.UsesUnhollower,
+            UsesIl2CppInterop = e.UsesIl2CppInterop,
+            UsesPreferences = e.UsesPreferences,
+            ManualPatching = e.ManualPatching,
+            DontPatchAll = e.DontPatchAll,
+        };
+        if (e.References != null)
+            foreach (var kv in e.References)
+                if (Version.TryParse(kv.Value, out var rv)) m.References[kv.Key] = rv;
+        if (e.Hooks != null)
+            foreach (var h in e.Hooks)
+                m.Hooks.Add(new HookTarget { Type = h.Type, Method = h.Method, Kind = h.Kind, SkipsOriginal = h.SkipsOriginal, PatchClass = h.PatchClass, Manual = h.Manual });
+        return m;
+    }
+
+    private static DiskEntry ToDisk(string path, long len, long ticks, ModManifest m)
+    {
+        var refs = new Dictionary<string, string>(m.References.Count, StringComparer.OrdinalIgnoreCase);
+        foreach (var kv in m.References) refs[kv.Key] = kv.Value.ToString();
+        return new DiskEntry
+        {
+            Path = path,
+            Len = len,
+            Ticks = ticks,
+            Readable = m.Readable,
+            Error = m.Error,
+            AssemblyName = m.AssemblyName,
+            AssemblyVersion = m.AssemblyVersion?.ToString(),
+            IsMelon = m.IsMelon,
+            IsExpansion = m.IsExpansion,
+            MinStarlight = m.MinStarlight,
+            CompatibleWith = m.CompatibleWith,
+            CooperativeHooks = m.CooperativeHooks,
+            LegacyInfo = m.LegacyInfo,
+            MelonKind = m.MelonKind,
+            MelonName = m.MelonName,
+            MelonVersion = m.MelonVersion,
+            MelonAuthor = m.MelonAuthor,
+            TargetFramework = m.TargetFramework,
+            LoaderRef = m.LoaderRef?.ToString(),
+            RequiredLoader = m.RequiredLoader,
+            RequiredIsMinimum = m.RequiredIsMinimum,
+            GameVersions = m.GameVersions,
+            Games = m.Games.Select(g => new[] { g.Developer, g.Name }).ToList(),
+            Domain = m.Domain,
+            Platforms = m.Platforms,
+            Processes = m.Processes,
+            Additional = m.Additional,
+            Optional = m.Optional,
+            Incompatible = m.Incompatible,
+            Priority = m.Priority,
+            References = refs,
+            UsesHarmony = m.UsesHarmony,
+            UsesUnhollower = m.UsesUnhollower,
+            UsesIl2CppInterop = m.UsesIl2CppInterop,
+            UsesPreferences = m.UsesPreferences,
+            ManualPatching = m.ManualPatching,
+            DontPatchAll = m.DontPatchAll,
+            Hooks = m.Hooks.Select(h => new DiskHook { Type = h.Type, Method = h.Method, Kind = h.Kind, SkipsOriginal = h.SkipsOriginal, PatchClass = h.PatchClass, Manual = h.Manual }).ToList(),
+        };
+    }
+
+    public static void LoadDiskCache(string? cacheDir)
+    {
+        if (string.IsNullOrEmpty(cacheDir)) return;
+        lock (Gate)
+        {
+            if (string.Equals(_diskCacheDir, cacheDir, StringComparison.OrdinalIgnoreCase)) return;
+            _diskCacheDir = cacheDir;
+        }
+        try
+        {
+            string file = IOPath.Combine(cacheDir, "manifests-v2.json");
+            if (!File.Exists(file)) return;
+            var df = JsonSerializer.Deserialize<DiskFile>(File.ReadAllText(file));
+            if (df == null || df.Version != 2) return;
+            lock (Gate)
+            {
+                if (df.Entries != null)
+                    foreach (var e in df.Entries)
+                        if (!string.IsNullOrEmpty(e.Path) && !Cache.ContainsKey(e.Path))
+                            Cache[e.Path] = (e.Len, e.Ticks, FromDisk(e));
+                if (df.Versions != null)
+                    foreach (var v in df.Versions)
+                        if (!string.IsNullOrEmpty(v.Path) && !Versions.ContainsKey(v.Path))
+                            Versions[v.Path] = (v.Len, v.Ticks, v.Ver != null && Version.TryParse(v.Ver, out var pv) ? pv : null);
+            }
+        }
+        catch { }
+    }
+
+    public static void SaveDiskCache(string? cacheDir)
+    {
+        if (string.IsNullOrEmpty(cacheDir)) return;
+        List<DiskEntry> entries;
+        List<DiskVer> versions;
+        lock (Gate)
+        {
+            if (!_diskDirty) return;
+            _diskDirty = false;
+            entries = new List<DiskEntry>(Cache.Count);
+            foreach (var kv in Cache) entries.Add(ToDisk(kv.Key, kv.Value.Len, kv.Value.Ticks, kv.Value.M));
+            versions = new List<DiskVer>(Versions.Count);
+            foreach (var kv in Versions) versions.Add(new DiskVer { Path = kv.Key, Len = kv.Value.Len, Ticks = kv.Value.Ticks, Ver = kv.Value.V?.ToString() });
+        }
+        try
+        {
+            Directory.CreateDirectory(cacheDir);
+            string file = IOPath.Combine(cacheDir, "manifests-v2.json");
+            string tmp = file + ".tmp";
+            File.WriteAllText(tmp, JsonSerializer.Serialize(new DiskFile { Version = 2, Entries = entries, Versions = versions }));
+            File.Move(tmp, file, true);
+        }
+        catch { }
     }
 
     /// Манифест из кэша, если файл не менялся (без чтения DLL — только размер и время).
@@ -202,6 +423,7 @@ public static class ManifestReader
             {
                 if (Versions.Count > 4000) Versions.Clear();
                 Versions[fi.FullName] = (fi.Length, fi.LastWriteTimeUtc.Ticks, v);
+                _diskDirty = true;
             }
             return v;
         }
@@ -995,7 +1217,17 @@ public sealed class LoaderEnv
 
     public string ShortGameVersion { get { int i = GameVersion.IndexOf(' '); return i > 0 ? GameVersion.Substring(0, i) : GameVersion; } }
 
-    public Version? VersionOf(string asm) => Known.TryGetValue(asm, out var p) ? ManifestReader.AssemblyVersionOf(p) : null;
+    private readonly Dictionary<string, Version?> _versionCache = new(StringComparer.OrdinalIgnoreCase);
+
+    public Version? VersionOf(string asm)
+    {
+        if (!Known.TryGetValue(asm, out var p)) return null;
+        lock (_versionCache)
+            if (_versionCache.TryGetValue(asm, out var v)) return v;
+        var res = ManifestReader.AssemblyVersionOf(p);
+        lock (_versionCache) _versionCache[asm] = res;
+        return res;
+    }
     public string WhereOf(string asm) => KnownWhere.TryGetValue(asm, out var w) ? w : "";
 
     private static readonly Regex LoaderRx = new(@"MelonLoader v(\d+\.\d+\.\d+(?:\.\d+)?)(?:\s+([A-Za-z][\w-]*))?", RegexOptions.CultureInvariant);
@@ -1190,7 +1422,7 @@ public sealed class LoaderEnv
         try
         {
             if (!Directory.Exists(dir)) return 0;
-            foreach (var f in Directory.GetFiles(dir, "*.dll", SearchOption.TopDirectoryOnly))
+            foreach (var f in Directory.EnumerateFiles(dir, "*.dll", SearchOption.TopDirectoryOnly))
             {
                 string name = IOPath.GetFileNameWithoutExtension(f);
                 if (!env.Known.ContainsKey(name)) { env.Known[name] = f; env.KnownWhere[name] = where; }
@@ -1344,6 +1576,7 @@ public sealed class CompatReport
     public LoaderEnv Env = new();
     public IReadOnlyDictionary<string, ModManifest> Manifests = new Dictionary<string, ModManifest>();
     public readonly Dictionary<string, List<CompatIssue>> ByMod = new(StringComparer.OrdinalIgnoreCase);
+    internal readonly Dictionary<string, List<CompatIssue>> BaseByMod = new(StringComparer.OrdinalIgnoreCase);
     public static readonly List<CompatIssue> None = new();
     public TimeSpan Took;
 
@@ -1424,12 +1657,22 @@ public static class CompatChecker
         return l;
     }
 
-    /// Прочитать манифесты установленных модов (кэш по времени файла).
+    /// Прочитать манифесты установленных модов (кэш по времени файла, параллельно при > 4 модах).
     public static Dictionary<string, ModManifest> ReadManifests(IEnumerable<ModEntry> mods)
     {
-        var d = new Dictionary<string, ModManifest>(StringComparer.OrdinalIgnoreCase);
+        var items = new List<ModEntry>();
         foreach (var m in mods)
-            if (!m.Available && !string.IsNullOrEmpty(m.Path) && File.Exists(m.Path)) d[m.Id] = ManifestReader.Read(m.Path);
+            if (!m.Available && !string.IsNullOrEmpty(m.Path) && File.Exists(m.Path)) items.Add(m);
+        var d = new Dictionary<string, ModManifest>(items.Count, StringComparer.OrdinalIgnoreCase);
+        if (items.Count <= 4)
+        {
+            foreach (var m in items) d[m.Id] = ManifestReader.Read(m.Path);
+            return d;
+        }
+        var results = new ModManifest[items.Count];
+        Parallel.For(0, items.Count, new ParallelOptions { MaxDegreeOfParallelism = Math.Clamp(Environment.ProcessorCount, 2, 8) },
+            i => results[i] = ManifestReader.Read(items[i].Path));
+        for (int i = 0; i < items.Count; i++) d[items[i].Id] = results[i];
         return d;
     }
 
@@ -1449,8 +1692,36 @@ public static class CompatChecker
         {
             if (m.Available || !manifests.TryGetValue(m.Id, out var mf) || !mf.Readable) continue;
             var list = PerMod(m, mf, env, log, modNames);
+            if (list.Count > 0) rep.BaseByMod[m.Id] = new List<CompatIssue>(list);
             if (mf.IsExpansion) list.AddRange(ExpansionIssues(m, mf, mods, isOn));
             if (list.Count > 0) rep.ByMod[m.Id] = list;
+        }
+        CrossMod(rep, mods, manifests, isOn);
+        foreach (var l in rep.ByMod.Values) l.Sort((a, b) => b.Level.CompareTo(a.Level));
+        rep.Took = sw.Elapsed;
+        return rep;
+    }
+
+    /// Быстрый пересчёт при переключении отметок модов: PerMod результаты берутся из previous.BaseByMod без пересчёта.
+    public static CompatReport Recheck(CompatReport? previous, IReadOnlyList<ModEntry> mods, IReadOnlyDictionary<string, ModManifest> manifests, Func<string, bool> isOn, LoaderEnv env, MelonLogInfo? log)
+    {
+        if (previous == null || !ReferenceEquals(previous.Env, env) || !ReferenceEquals(previous.Manifests, manifests))
+            return Check(mods, manifests, isOn, env, log);
+        var sw = Stopwatch.StartNew();
+        var rep = new CompatReport { Env = env, Manifests = manifests };
+        foreach (var kv in previous.BaseByMod)
+        {
+            var copy = new List<CompatIssue>(kv.Value);
+            rep.BaseByMod[kv.Key] = kv.Value;
+            rep.ByMod[kv.Key] = copy;
+        }
+        foreach (var m in mods)
+        {
+            if (m.Available || !manifests.TryGetValue(m.Id, out var mf) || !mf.Readable || !mf.IsExpansion) continue;
+            var exp = ExpansionIssues(m, mf, mods, isOn);
+            if (exp.Count == 0) continue;
+            if (!rep.ByMod.TryGetValue(m.Id, out var list)) rep.ByMod[m.Id] = list = new List<CompatIssue>();
+            list.AddRange(exp);
         }
         CrossMod(rep, mods, manifests, isOn);
         foreach (var l in rep.ByMod.Values) l.Sort((a, b) => b.Level.CompareTo(a.Level));
